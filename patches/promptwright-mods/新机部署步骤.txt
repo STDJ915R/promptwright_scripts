@@ -1,0 +1,164 @@
+﻿====================================================================
+新机部署步骤（promptwright 修改版）
+====================================================================
+生成时间：2026-11-10
+适用：Windows 10/11 + WSL2（也可纯 Windows）
+本包内容：3 个补丁 + 3 个 Modelfile + start-ollama.cmd + 文件说明.txt
+
+--------------------------------------------------------------------
+0. 基准信息（很重要）
+--------------------------------------------------------------------
+上游仓库 commit（补丁必须打在这个 HEAD 上）：
+    52317cf7d00f46a383f137839e57efb24f22d9d9
+
+打补丁顺序（必须按这个顺序，已验证三步全绿）：
+    1) content-null-change.patch
+    2) case-compiler.patch
+    3) agent-timeout-change.patch
+
+打完得到 23 个文件变化（17 个修改 + 6 个新增）：
+    packages/core/src/compiler/*（新增整套编译器，含 notes.ts）
+    packages/core/scripts/case-compile.mjs / case-run.mjs / case-run-branch.mjs / case-list.mjs
+    packages/core/src/provider/content-normalizer.ts
+    packages/desktop/src/renderer/components/CasesPanel.tsx
+    ……以及 client.ts / config/*.ts / orchestrator.ts / route-to-agent.ts /
+    desktop main+preload+renderer 接线 / pw-cli.agent.md / package.json
+
+⚠ 补丁不包含 pnpm-lock.yaml（依赖锁变了 1106/962 行）。
+   打完必须 pnpm install，不要指望 lock 文件一致。
+
+--------------------------------------------------------------------
+1. 方案 A：整包复制（最省事，推荐）
+--------------------------------------------------------------------
+1.1 复制源码目录（不含 node_modules 约 28MB）
+        C:\Users\18901\promptwright  →  新机同一路径或任意路径
+1.2 复制配置
+        C:\Users\18901\AppData\Roaming\Promptwright\config.yaml
+        → 新机 %APPDATA%\Promptwright\config.yaml
+        ⚠ 里面如果写了 API key，复制时注意别外传；本地 Ollama 一般不需要 key。
+1.3 复制历史录制会话（可选，想重编老用例才需要）
+        C:\Users\18901\.copilot\session-state\
+1.4 复制用例（可选）
+        <仓库>\cases\
+1.5 在新机执行：
+        cd <仓库>
+        pnpm install
+        pnpm --filter @promptwright/core build
+
+--------------------------------------------------------------------
+2. 方案 B：从上游 clone + 打补丁（干净可复现）
+--------------------------------------------------------------------
+2.1 取到同一个 commit
+        git clone <上游地址> promptwright
+        cd promptwright
+        git checkout 52317cf7d00f46a383f137839e57efb24f22d9d9
+
+2.2 打补丁（三个都要，顺序不能换）
+        git apply --ignore-whitespace content-null-change.patch
+        git apply --ignore-whitespace case-compiler.patch
+        git apply --ignore-whitespace agent-timeout-change.patch
+
+    ⚠ --ignore-whitespace 不能省：Windows 检出常带 CRLF，
+      不加会报 “patch does not apply”。
+
+2.3 装依赖并编译
+        pnpm install
+        pnpm --filter @promptwright/core build
+        pnpm --filter @promptwright/desktop build      # 桌面端（可选，开发模式可跳过）
+
+2.4 如果要回滚
+        git apply -R --ignore-whitespace agent-timeout-change.patch
+        git apply -R --ignore-whitespace case-compiler.patch
+        git apply -R --ignore-whitespace content-null-change.patch
+        （content-null 原来的完整版备份在同目录 .bak-1655）
+
+--------------------------------------------------------------------
+3. 环境依赖
+--------------------------------------------------------------------
+3.1 必需
+        Node.js 24（node -v 应为 v24.x）
+        pnpm 11（corepack enable && corepack prepare pnpm@latest --activate）
+        Git
+        Google Chrome（case:run 默认 --channel chrome）
+3.2 Playwright 浏览器（首次）
+        pnpm --filter @promptwright/desktop exec playwright install chromium
+3.3 Ollama（本地模型）
+        Windows 侧安装 Ollama，默认监听 127.0.0.1:11434
+        start-ollama.cmd 里用的是 http://localhost:11434/v1
+
+--------------------------------------------------------------------
+4. 本地模型（Modelfile）
+--------------------------------------------------------------------
+本目录带了三个 Modelfile，分别对应三个定制模型：
+
+    Modelfile.qwen3.5-agent-v2   → qwen3.5:9b-agent-v2   （num_ctx 32768）
+    Modelfile.qwen3-8b-agent-v2  → qwen3:8b-agent-v2     （num_ctx 16384）
+    Modelfile.qwen3-8b-agent-v3  → qwen3:8b-agent-v3     （/no_think 烧进 TEMPLATE，最快）
+
+在新机上重建（先确保基础模型已 pull 过）：
+    ollama pull qwen3.5:9b
+    ollama pull qwen3:8b
+    ollama create qwen3.5:9b-agent-v2  -f Modelfile.qwen3.5-agent-v2
+    ollama create qwen3:8b-agent-v2    -f Modelfile.qwen3-8b-agent-v2
+    ollama create qwen3:8b-agent-v3    -f Modelfile.qwen3-8b-agent-v3
+
+    ollama list        # 确认三个都建出来了
+
+显存说明：8GB 显存（RTX 5060 Laptop）上，qwen3:8b 用 8192 上下文可 100% 在 GPU；
+         Modelfile 里写的 16384 在 8GB 上会溢出到 CPU，速度明显变慢。
+         显存更小就把 num_ctx 往下调。
+
+--------------------------------------------------------------------
+5. 配置 config.yaml
+--------------------------------------------------------------------
+路径：%APPDATA%\Promptwright\config.yaml
+
+关键字段（本地 Ollama 示例）：
+    provider:
+      type: openai
+      baseUrl: http://localhost:11434/v1
+      model: qwen3.5:9b-agent-v2
+      displayName: "Local Ollama - qwen3.5:9b-agent-v2"
+      normalizeNullContent: true      # 必须开：否则 Ollama 会拒绝 content:null
+
+说明：
+    - normalizeNullContent: true 走本地回环代理，把 content:null 改写成 ""，
+      与 start-ollama.cmd 里的 PROMPTWRIGHT_PROVIDER_NORMALIZE_NULL_CONTENT=1 等价。
+    - 换模型只改 model 字段，改完要重启应用（config.yaml 只在启动时读）。
+
+--------------------------------------------------------------------
+6. 启动方式
+--------------------------------------------------------------------
+6.1 桌面端（开发模式）
+        pnpm dev:desktop
+    ⚠ dev:desktop 不监听 packages/core；改了 core 必须
+       pnpm --filter @promptwright/core build 并重启应用。
+
+6.2 CLI / 单条用例（双击或用 start-ollama.cmd）
+        pnpm case:list
+        pnpm case:run <用例名> --headed --slow-mo 600 --step-delay 1500 --keep-open
+    退出码：0 通过 / 1 断言失败 / 2 环境问题
+
+--------------------------------------------------------------------
+7. 验收清单
+--------------------------------------------------------------------
+[ ] pnpm --filter @promptwright/core build            → exit 0
+[ ] pnpm case:list                                     → 能列出 cases 下用例
+[ ] ollama list                                        → 三个 agent 模型都在
+[ ] pnpm dev:desktop                                   → 能打开窗口、Cases 面板可见
+[ ] 双击某个 cases\<名称>\<名称>_start.cmd             → 有界面地跑完并打印 PASSED/FAILED
+[ ] 被测系统可访问（http://localhost:10020/clss-report）
+
+--------------------------------------------------------------------
+8. 已知坑（都是踩过的）
+--------------------------------------------------------------------
+1) 改 core 后不重启桌面端 → 用的还是旧代码（补丁不生效）。
+2) Windows 上 ESM 动态 import() 必须传 pathToFileURL(...).href，别传裸路径。
+3) 从 WSL 访问被测系统会被 IP 白名单拦，脚本要在 Windows 侧跑。
+4) --timeout 单位是毫秒（脚本按毫秒传给 Playwright）。
+5) 行内同名按钮（查看/编辑/填报…）现在会自动取第一个；不要再用 text 精确匹配带空格的写法。
+6) 分支动作若在录制中未出现，会被标记 optional（找不到跳过），不会卡满超时。
+7) pnpm 的 "patchedDependencies" 字段新版本不再读取，出现告警可忽略。
+8) 含中文的 .ps1 必须存 UTF-8 BOM，否则 Windows PowerShell 按 GBK 解析报 ParserError。
+
+====================================================================

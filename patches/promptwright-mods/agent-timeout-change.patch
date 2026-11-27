@@ -1,0 +1,97 @@
+diff --git a/packages/core/src/agents/orchestrator.ts b/packages/core/src/agents/orchestrator.ts
+index b78b1d7..be26d15 100644
+--- a/packages/core/src/agents/orchestrator.ts
++++ b/packages/core/src/agents/orchestrator.ts
+@@ -164,7 +164,7 @@ export class OrchestratorAgent extends EventEmitter {
+     try {
+       const response = await this.orchestratorSession.sendAndWait(
+         { prompt },
+-        600000, // 10 minute timeout
++        90000000, // 25 h — must exceed the sub-agent timeout (24 h)
+       );
+ 
+       return response?.data.content || "";
+@@ -211,9 +211,56 @@ export class OrchestratorAgent extends EventEmitter {
+ 
+     const response = await session.sendAndWait(
+       { prompt },
+-      300000, // 5 minute timeout
++      86400000, // 24 hour timeout (slow local models)
+     );
+ 
++    // ReAct loop gotcha: the moment an assistant message carries no tool call the
++    // SDK treats the turn as finished, and a direct-agent run ends with it. Models
++    // routinely print "第1步 打开网页：TEST PASSED" and stop there, so a 10-step
++    // case silently stops after step 1. Keep nudging while the transcript still
++    // looks like a step-by-step run and no RESULT line has been produced yet.
++    const CONTINUE_PROMPT =
++      "继续执行下一个步骤。只做一步；做完单独一行输出该步结果" +
++      "（第N步 <步骤名>：TEST PASSED 或 第N步 <步骤名>：TEST FAILED — 原因）。" +
++      "不要总结，不要停下来。";
++    const MAX_CONTINUATIONS = 30;
++    const looksLikeStepRun = (t: string) => /第\s*\d+\s*步|TEST\s+(PASSED|FAILED)/i.test(t);
++    const hasResult = (t: string) => /RESULT\s*:/i.test(t);
++    // Only keep nudging when the ORIGINAL prompt is written in the step-report style.
++    // That way ordinary prompts are never followed by 30 phantom continuations.
++    const stepStylePrompt = looksLikeStepRun(prompt) || hasResult(prompt);
++
++    let text = response?.data.content || "";
++    let emptyRounds = 0;
++    let proseRounds = 0;
++    for (let rounds = 0; rounds < MAX_CONTINUATIONS; rounds++) {
++      if (!stepStylePrompt || hasResult(text)) break;
++      // A prose summary ("TEST PASSED: 报表管理页面功能验证完成…") is not a step
++      // report, but models use it to bail out early. Give it a couple of nudges
++      // before accepting that the run really is over.
++      if (text.trim() && !looksLikeStepRun(text)) {
++        if (++proseRounds > 2) break;
++      }
++      // Re-anchor on the last completed step when we know it.
++      const lastStep = [...text.matchAll(/第\s*(\d+)\s*步/g)].pop();
++      const nextStep = lastStep ? Number(lastStep[1]) + 1 : null;
++      const nudge =
++        (nextStep ? `继续执行第 ${nextStep} 步。` : "") +
++        CONTINUE_PROMPT +
++        (text.trim() ? "" : "上一次回复没有任何内容，请直接继续，不要空回复。") +
++        "不要用总结代替步骤结果，必须按“…第N步…”逐行输出。";
++      const next = await session.sendAndWait({ prompt: nudge }, 86400000);
++      const more = next?.data.content || "";
++      if (!more.trim()) {
++        // A truly empty assistant message (no text, no tool call) ends the SDK run.
++        // Retry a couple of times, then give up instead of spinning forever.
++        if (++emptyRounds >= 3) break;
++        continue;
++      }
++      emptyRounds = 0;
++      text = text ? `${text}\n${more}` : more;
++    }
++
+     // In direct-agent mode there is no orchestrator turn that goes idle — the
+     // sub-agent's completion IS the end of execution. The UI ignores session_idle
+     // tagged with a sub-agent name (sub-agents finish their own turns mid-
+@@ -221,7 +268,7 @@ export class OrchestratorAgent extends EventEmitter {
+     // signal the whole run is done. Without this the UI stays stuck on "Thinking".
+     this.emit("jarvis-event", { type: "session_idle", _agentName: "orchestrator" } as any);
+ 
+-    return response?.data.content || "";
++    return text;
+   }
+ 
+   /**
+diff --git a/packages/core/src/agents/tools/route-to-agent.ts b/packages/core/src/agents/tools/route-to-agent.ts
+index 835795b..6ffe87f 100644
+--- a/packages/core/src/agents/tools/route-to-agent.ts
++++ b/packages/core/src/agents/tools/route-to-agent.ts
+@@ -75,9 +75,11 @@ export function createRouteToAgentTool(
+         );
+ 
+         // Send the task to the sub-agent and wait for completion
++        // Timeout for a full sub-agent run. Raised to 24 hours: local models can
++        // spend several minutes per step, and a long multi-page case may need more.
+         const response = await session.sendAndWait(
+           { prompt: taskDescription },
+-          300000, // 5 minute timeout for test execution
++          86400000, // 24 hour timeout for test execution
+         );
+ 
+         const result = response?.data.content || "Agent completed without a response.";

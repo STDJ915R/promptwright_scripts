@@ -1,0 +1,815 @@
+﻿promptwright 修改件 · 文件说明
+生成时间：2026-09-29
+最后更新：2026-10-20（新增第 5、6 项）
+本文件夹存放对「原版 promptwright」的 6 份修改 / 配套文件。
+（这里的“原版”指尚未含 content:null 改写代理的版本，形态类似桌面的
+ promptwright-main-SNAPSHOT-20260924。）
+
+====================================================================
+1) content-null-change.patch
+====================================================================
+类型：git 补丁（功能的“安装包”）
+作用：给 promptwright 加上「content: null 重写代理」功能。
+      原理：Copilot runtime 对“只带工具调用的助手消息”会发出 content: null，
+      Ollama 等严格的 OpenAI 兼容服务会报
+      "invalid message content type: <nil>"。
+      该补丁在本地 127.0.0.1 起一个反向代理，把 null 改写成 "" 再转发。
+影响文件（共 8 处）：
+      README.md
+      promptwright.config.example.yaml
+      packages/core/src/client.ts
+      packages/core/src/config/index.ts
+      packages/core/src/config/provider.ts
+      packages/core/src/config/types.ts
+      packages/core/src/index.ts
+      packages/core/src/provider/content-normalizer.ts   ← 新增文件（代理本体）
+是否随机器变：不变（内部全是相对路径 a/… b/…，与用户名/位置无关）。
+用法：用下面的 rollback-content-null.cmd 应用/撤销；或手动
+      git apply --ignore-whitespace content-null-change.patch
+
+====================================================================
+2) rollback-content-null.cmd
+====================================================================
+类型：Windows 批处理脚本（补丁的“开关 + 自检”工具）
+作用：一键 应用 / 撤销 / 查看 / 自检 上面那份补丁。子命令：
+      status    查看状态（是否已应用、下一步能做啥）
+      reapply   打上补丁（安装功能）
+      rollback  反向打补丁（撤销功能，回到原版）
+      verify    在 packages/core 跑 tsc --noEmit 类型检查
+特点：没有任何硬编码路径。补丁取“脚本所在目录”的 .patch；
+      仓库路径从 rollback-content-null.config 读取，
+      若没有 config 则自动探测、再不行就弹窗问一次并记住。
+是否随机器变：不变（拷这个 + patch 即可到处跑）。
+注意：改完源码后要 pnpm install && pnpm build 才生效；
+      dist 被 gitignore，git 不管编译产物。
+
+====================================================================
+3) rollback-content-null.config
+====================================================================
+类型：纯文本配置（每台机器可随意改）
+作用：给 rollback-content-null.cmd 提供本机路径。两行关键：
+      REPO  = 本机 promptwright 仓库路径
+      PATCH = 补丁文件路径
+是否随机器变：可变（换机器只改这里）。
+注意：当前 PATCH 指向 C:\Users\18901\Desktop\content-null-change.patch。
+      若把整套文件搬到别处，记得把 PATCH 也改成新位置；
+      或删掉 PATCH 那一行，让脚本默认使用“同目录的 patch”。
+
+====================================================================
+4) Modelfile.qwen3.5-agent-v2
+====================================================================
+类型：Ollama Modelfile（本地模型的参数定义）
+作用：定义一份调好参数、专用于 Promptwright 浏览器 agent 循环的本地模型
+      qwen3.5:9b-agent-v2（沿用同一份 qwen3.5:9b 权重，只换默认采样参数）。
+关键参数（相对旧的 qwen3.5:9b-agent）：
+      presence_penalty 1.5 -> 0     （1.5 会抑制“每步都发 tool_call”的模式，
+                                     导致循环走到第 2 步就停）
+      temperature      0.6 -> 0.2   （工具选择更确定）
+      top_k             20 -> 40    （减少过度截断）
+      repeat_penalty   1.1 -> 1.05  （允许重复工具调用结构）
+      num_ctx / top_p 保持不变（32768 / 0.9）
+是否随机器变：不变（但目标机需已有 ollama pull qwen3.5:9b）。
+用法：
+      ollama create qwen3.5:9b-agent-v2 -f <本文件路径>
+      再让启动脚本里的 PROMPTWRIGHT_PROVIDER_MODEL 指向 qwen3.5:9b-agent-v2。
+
+====================================================================
+5) agent-timeout-change.patch
+====================================================================
+类型：git 补丁
+作用（两部分）：
+      A. 超时放宽：把 agent 执行链路的超时从「5 分钟」放宽到「24 小时」，解决
+         慢速本地模型跑 agentic 浏览器流程时必然出现的
+         "Timeout after N ms waiting for session.idle"。共 3 处（单位：毫秒）：
+      packages/core/src/agents/tools/route-to-agent.ts
+        sendAndWait(..., 86400000)         子 agent 实际执行的那层（24 小时）
+      packages/core/src/agents/orchestrator.ts
+        processQuery:            90000000  外层等子 agent，必须更长（25 小时）
+        processDirectAgentQuery: 86400000  direct-agent 模式（24 小时）
+      为什么必须改三处：orchestrator 自己的 sendAndWait 是外层，
+      若只把子 agent 提到 24 小时，外层会先超时。
+      为什么外层用 25 小时而不是 24 小时：留 1 小时余量，
+      避免两层同时到点、子 agent 的结果来不及回传。
+      （历史：5 分钟 → 15 分钟 → 60 分钟 → 24 小时；
+        60 分钟那版起因是一次 16m47s 的用例被外层超时夹断；
+        24 小时是 2026-11-06 按用户要求把响应上限一次性放宽，长用例不再被夹断）
+
+      B. 自动续跑（2026-11-06 新增，有行为变化）：
+         Copilot 的 ReAct 循环里，助手消息只要**不带 tool call**，SDK 就当这一轮结束，
+         direct-agent 的整个 run 也随之结束。9B 模型常见表现有两种：
+           ① 输出“第1步 打开网页：TEST PASSED”后停下 —— 10 步的用例只跑第 1 步；
+           ② 干脆发一条 content="" 且没有 tool call 的空消息 —— 直接静默结束
+              （实测会话 58a811d0：第 6 步刚做完就断在这一条上）。
+         orchestrator.processDirectAgentQuery 在 sendAndWait 返回后的续跑规则：
+           - 判断依据改成看**原始提示词**是不是分步格式
+             （含「第N步」/TEST PASSED/FAILED/RESULT），而不是看回复文本；
+             这样空回复也能被续跑，普通提示词则一次都不会被多推。
+           - 已出现 “RESULT:” 结论行 → 停止。
+           - 文本非空且不含「第N步」→ 认为模型已用散文收尾，停止（不误伤）。
+           - 空回复最多重试 3 次（每次给模型重新开口的机会），仍为空才放弃。
+           - 续跑时会带上步号：从已有文本取最后一个「第N步」，推它
+             “继续执行第 N+1 步…”。
+           - 最多 30 次；返回值改为拼接后的完整文本。
+         注意：这是运行时行为改动，改完必须重启桌面应用才生效。
+影响文件（共 2 个）：
+      packages/core/src/agents/tools/route-to-agent.ts
+      packages/core/src/agents/orchestrator.ts
+是否随机器变：不变（内部全是相对路径 a/… b/…，与用户名/位置无关）。
+用法：
+      cd <repo>
+      git apply --ignore-whitespace agent-timeout-change.patch      # 应用
+      git apply -R --ignore-whitespace agent-timeout-change.patch   # 回滚
+      然后必须重新编译 core：pnpm --filter @promptwright/core build
+      （desktop 的 dev 脚本不监听 core，改完还要重启应用才生效）
+验证：已在干净 HEAD 检出上实测 —— 正向 apply 通过、反向 -R apply 也通过。
+
+====================================================================
+6) case-compiler.patch
+====================================================================
+类型：git 补丁（新功能）
+作用：把「一次 agent 执行的录制」编译成【无需 LLM】的确定性用例，并可重复执行。
+      即：跑一遍自然语言用例 → 从事件日志里抽出真实浏览器动作和断言 →
+      生成 cases/<name>/case.json → 以后直接重放，全程不调模型。
+
+原理：agent 通过 run_command 调用 playwright-cli，而 playwright-cli 每次都会回吐
+      它实际执行的 Playwright 代码（"### Ran Playwright code"，已是 getByRole/
+      getByText 这种稳定定位，不是 e32 这种临时 ref）。所以动作层可以零成本、
+      确定性地抽出来。断言层只在【编译时】用一次模型（或规则回退），写进 case.json。
+
+新增文件：
+      packages/core/src/compiler/types.ts        类型定义（LocatorSpec/Action/Assertion）
+      packages/core/src/compiler/extract.ts      从 events.jsonl 抽动作/快照/结论
+      packages/core/src/compiler/assertions.ts   NL 校验 -> expect()（一次性 LLM + 规则回退）
+      packages/core/src/compiler/runner.ts       Playwright 解释器（无 LLM）
+      packages/core/src/compiler/store.ts         cases/<name>/ 读写
+      packages/core/src/compiler/index.ts         compileCase()/compileCaseDraft() 入口
+      packages/core/scripts/case-compile.mjs     命令行：编译（带人工确认）
+      packages/core/scripts/case-run.mjs         命令行：执行
+      packages/core/scripts/case-list.mjs        命令行：列表
+      packages/desktop/src/renderer/components/CasesPanel.tsx   桌面端 Cases 面板（新增）
+改动文件：
+      package.json                         加 3 个 script（case:compile / case:run / case:list）
+      packages/core/src/index.ts           加 export
+      packages/desktop/src/main/index.ts   加 cases:* IPC（list/read/compile/save/run）
+      packages/desktop/src/preload.ts      暴露 window.jarvis.cases.*
+      packages/desktop/src/renderer/App.tsx          接入 cases 视图
+      packages/desktop/src/renderer/components/ToolBar.tsx  左侧工具栏加 Cases 图标
+      packages/desktop/src/renderer/global.d.ts      补 cases 类型声明
+
+人工确认（两端都有）：
+      CLI    ：编译后会打印动作/断言并问  [y]es / [n]o / [e]dit JSON；非交互环境必须显式
+               加 --yes 才会写盘（否则退出码 3，一个文件也不写）。
+      桌面端 ：编译只生成草稿，面板里显示“待确认”——必须点「保存」才写 case.json；
+               也可先点「运行」验证再保存。
+
+用法：
+      pnpm case:compile --session latest --name my-case    # 交互：确认后才写入
+      pnpm case:compile --session latest --yes             # 非交互（CI）
+      pnpm case:compile --session 98d3d6ed --no-llm        # 纯规则（不调模型）
+      pnpm case:list
+      pnpm case:run my-case                               # 无 LLM 执行
+      pnpm case:run my-case --headed                       # 看得见浏览器
+      桌面端：左侧工具栏 → Cases → 「编译最新会话」→ 确认 → 「运行」
+回滚：
+      git apply -R --ignore-whitespace case-compiler.patch
+      然后删掉 cases/ 目录（生成物）
+
+注意：
+      1) 执行需要 @playwright/test（已在 packages/desktop 的 devDependencies，本补丁不加新依赖），
+         且默认用本机 Chrome（--channel chrome），不依赖 playwright 自带浏览器。
+      2) 编译后建议人工看一眼断言（脚本会打印出来）。已内置两个清理：
+         - 模型把值包成 "T-B-999" 时自动去引号
+         - goto/click 后等 networkidle，避免列表页的【旧响应覆盖新结果】竞态
+           （实测：不等会读到 19 条，等了稳定读到 0 条）
+      3) 不支持：browser_evaluate、自定义 JS、iframe、多标签页、文件上传、纯视觉断言。
+         这类步骤会被跳过并记入 compile.notes。
+      4) cases/ 是生成物，不入库；本补丁不包含任何具体用例。
+
+验证：已在干净 HEAD 检出上实测正向 apply 通过、反向 -R apply 也通过；
+      并用真实会话 98d3d6ed（clss-report T-B-999）跑通了
+      “编译 → 无 LLM 执行 → TEST FAILED（Total 0）”的全链路。
+
+2026-10-22 修订：
+      1) 断言加固（assertions.ts 的 hardenAssertions，已在 dist 导出供自测）：
+         - 丢弃同义反复断言（expected 等于定位文本本身）
+         - 禁用“裸文本”作断言目标（列表页会命中多个元素，Playwright 严格模式直接报错）；
+            toContainText 改挂 <body>，toHaveText 直接丢弃
+         - 去重
+        实测：1022 的 7 条原始断言 → 3 条（丢掉 4 条同义反复）。
+      2) 编译期 LLM 默认超时 180s → 600s（本地 9B + 大快照实测会超 3 分钟）。
+         仍可用 --timeout 覆盖。
+      3) pw-cli.agent.md 新增“取值不加引号”规则：
+         fill 的值是原样填充，`fill e39 "2027"` 会把引号一起写进输入框；
+         也不要用 "" 清空输入框（会填入两个引号字符）。
+      4) 样例用例 cases/1022 手工修订：去掉结尾“点回报表管理”（否则断言作用在错页面），
+         并去掉不稳定的 el-switch 步骤与内容型断言（该页数据/开关状态会变），
+         改为“2027 过滤后 4 行 / Total 4”。修订后 pnpm case:run 1022 → PASSED。
+      5) 新增 --keep-open：跑完不关浏览器，停下来等你看。
+         pnpm case:run <name> --headed --keep-open
+         交互终端：按回车关闭；非交互：Ctrl+C 关闭。
+         实现：runCase 支持 keepOpen / onBrowser，脚本拿句柄延后关闭。
+      6) 新增 --slow-mo 与 --step-delay（看慢动作用）：
+         pnpm case:run 1022 --headed --slow-mo 400 --step-delay 700
+         --slow-mo：每个 Playwright 动作内部放慢的毫秒数
+         --step-delay：每条动作/断言之间额外停顿的毫秒数
+         实测：1022 从 1.5s → 12.2s。
+      7) pw-cli.agent.md 新增「NO LOOPS」防死循环规则：
+         同一个目标最多试 2 次；失败后必须 snapshot 重新读页面，换路线或直接判失败；
+         禁止把同一命令换成 ctrl/shift/alt/meta 修饰键反复试。
+         起因：dabb537b 会话里对 e717 连续点了 18 次修饰键变体，白烧 16 分钟被超时夹断。
+      8) pw-cli.agent.md 新增「REF FRESHNESS」与「DROPDOWNS / SELECTS」：
+         - 开弹窗/下拉/跳页后，旧 ref 全部作废，必须重新 snapshot 再用新 ref；
+           最新快照里不存在的 ref 就是不存在，别接着点。
+         - 下拉选项在打开后才进 DOM；选项文本常带换行（如
+           "T-Q-4 …\n2026-Q1"），必须用“包含”匹配而不是全等；
+           页面可能有多个 el-select（分页/筛选/表单），先按标签确认是哪一个。
+         起因：bd72c8ce 会话在「创建问卷 → 请选择报表」处死循环
+         （反复点 e787/e563/e729 等——这些 ref 在任何一个快照里都不存在），
+         最后直接 goto 到审批页却没提交，无结论结束（6m42s）。
+         改完必须重启桌面应用，agent 提示词只在启动时加载。
+      9) 编译期四项闸门（extract.ts / assertions.ts / case-compile.mjs / CasesPanel.tsx）：
+         a) 丢弃内部 ok=false 的失败命令（录制时就没成功，重放必然也不成）
+         b) 丢弃没有回吐 Playwright 代码的命令（不再生成致命的 raw 步骤）
+         c) 丢弃过宽定位器（裸标签如 div/body/span；assertions 侧同样丢弃）
+         d) 断言为 0 时拒绝保存（CLI 退出码 6；桌面端「保存」按钮置灰 + 红字提示）；
+            确实想存空壳加 --allow-empty-assertions
+         实测（会话 42bf977c）：动作 16 → 11，去掉 3 条失败命令 + 1 条 css=div，
+         因为 0 断言 → exit 6、一个文件也没写。
+      10) pw-cli.agent.md 新增「TARGET SYNTAX」：
+         - click/fill/hover/select/check 的 <target> **只能是快照里的 ref（如 e15）**，
+           不能写选择器、不能写 JS、不能写描述；
+         - 要按文本定位用 `playwright-cli find <text>`（返回匹配节点 + ref），再用 ref click；
+         - 原生 <select> 用 `select <ref> <value>`；
+           自定义下拉（el-select 等）→ 点开 → snapshot/find → 点选项的 ref。
+         起因：9736f7d9 会话里模型先拿旧 ref e731 超时，之后开始瞎编语法：
+           click "combobox: 请选择报表"
+           click getByRole("combobox", { name: "请选择报表" })
+         两者都不是合法 target，白烧 21 分钟直到人工取消（事件里有 abort:1）。
+      11) 编译期的三个真实 bug（导致“总是 0 断言”）：
+         a) --timeout 单位错：脚本按毫秒传，但文档/口头都说“秒”，所以 --timeout 900
+            实际是 900ms，请求刚发出去就被 AbortController 中止。
+            已改为参数按**秒**换算（*1000），help 也改成 <seconds>。
+         b) 请求体写死了 temperature: 0 → Moonshot kimi-k3 直接 400：
+            "invalid temperature: only 1 is allowed for this model"。
+            已改为不传 temperature。
+         c) 退出时崩溃：process.exit() 撞上未关闭的 fetch socket，
+            Windows 上触发 libuv 断言（UV_HANDLE_CLOSING），
+            退出码变成 3221226505，把真正的 3/6 盖掉。
+            已改为包在 async IIFE 里、用 process.exitCode + return 自然退出。
+         实测：用 kimi-k3 编译 42bf977c → 成功生成 2~3 条断言，
+         非交互确认门干净返回 exit=3（不再崩溃）。
+      12) 链式定位器支持（extract.ts / types.ts / runner.ts）：
+         playwright-cli 常回吐 `page.locator('div').filter({ hasText: /^请选择报表$/ }).nth(4).click()`。
+         旧代码有两个 bug：
+           a) codeToAction 的正则只截到 `locator('div')`，后靲的 .filter/.nth 直接丢掉；
+           b) 丢掉后剩裸 `div` → 被“过宽定位”规则删除 → **打开下拉的那一步没了**，
+              重放必然找不到选项。
+         现在：
+           - 以“最后一个终止方法（click/fill/...）”切分，保留完整定位链；
+           - 支持 .filter({hasText}) → `:has-text("...")`；
+           - 新增 `nth?: number`（LocatorSpec 与 runner 均支持）。
+         样例：cases/2029-TQ4（9 动作 + 1 断言）pnpm case:run → PASSED（3.1s，无模型）。
+         注：自动编译的完整版仍会带上“关弹窗/跳菜单”这类收尾动作，那些在重放时不成立，
+         需手工裁到“提交”为止。这是本类探索式录制的固有限制，不是编译 bug。
+      13) 回退“断言为 0 禁止保存”（用户要求）：
+         CLI：不再 exit 6，只打印黄色警告「⚠ 断言数量为 0……（仅提醒，仍会照常保存）」；
+         桌面端：红色横幅 + 禁用保存 → 改为黄色提醒，保存按钮始终可用。
+         其它三项闸门（丢失败命令 / 去 raw / 去过宽定位）**保留**，
+         因为它们不影响保存，只影响生成的动作质量。
+      14) 新增 --skip-missing（匹配“录制带收尾动作”的问题）：
+         pnpm case:run <name> --skip-missing
+         目标不存在/不可见的动作会被标记 [SKIPPED] 并继续，不再整条用例失败；
+         结尾会输出 [skipped N]。
+         风险：它会把真正的失败也当成“跳过”，所以额外加了保护 ——
+         当 skipped>0 且用例断言为 0 时，会额外打印：
+           “本用例跳过了 N 步，且没有任何断言 —— 这个 PASSED 不代表功能正确。”
+      15) 下拉选择器的真实教训（case-590cf36d）：
+         `locator('div').filter({hasText}).nth(N)` 里的 nth 往往指错 div（点不中下拉）。
+         实测有效的是按文本点：{by:"text", text:"请选择报表", exact:false}。
+         两条样例已手工修正并通过：
+           cases/2029-TQ4           9 动作 + 1 断言 → PASSED (3.1s)
+           cases/case-590cf36d-…    6 动作 + 1 断言 → PASSED (2.6s)
+      16) 实测确认「目标应用本身没毛病」，并在提示词里补了 Element Plus 配方：
+         无头实测：对话框里只有 1 个 el-select；点 `.el-select__wrapper` → 弹出 17 个干净选项
+         （无分页噪音），T-Q-4 匹配 1 个，点选后下拉收起。
+         反面：`div:has-text("请选择报表").nth(2)` 点不中；`getByText("请选择报表")` 直接超时
+         （占位符不是文本节点）。
+         已在 pw-cli.agent.md 新增 ELEMENT PLUS SELECT 专节：
+           - 点 combobox 的 ref（wrapper），不要点 label 文本/随机 div；
+           - 选项展开后才存在，用 ref 或 find 匹配（含换行，用包含匹配）；
+           - 选完 snapshot 确认字段已回显。
+      17) 定位到“下拉好像被自动关掉”的真实原因（会话 6b1f4668）：
+         不是关掉，是**从未打开**：
+           - click e761 → 元素确实解析到了 `<input readonly role=combobox class=el-select__input>`，
+             但 click 超时（只读 input 被 wrapper 遮挡，不满足“可点击”）；
+           - find "请选择报表" → No matches（placeholder 不是快照文本）；
+           - 接着 click e759 成功，但回吐代码是 `locator('div').filter({hasText:/^请选择报表$/}).nth(2)`
+             —— 点到旁边的标签 div，对下拉无作用；
+           - 之后点击的 e781/e770/e817/e926 在**任何快照里都不存在**（模型在编 ref）。
+         解法（已验证）：click 也支持选择器 ——
+           playwright-cli click ".el-dialog .el-select__wrapper"
+         点它必开（实测 17 个选项，无分页噪音）。已将该降级链写入提示词：
+           点 combobox ref 超时 → 改点 `.el-dialog .el-select__wrapper` → 再选选项 ref。
+         （已同步优化 桌面\失败案例\case-01-toolbar-button - 副本.md 的下拉段落）
+      18) 弄清“提交后卡住”的真相（2029-TQ4）：
+         实测点击「提交」并不会关闭对话框，而是打开**第二个表单**：
+           报表填写 / T-Q-4 信息科技内外部审计情况表
+           显示参考列 | #1 信息科技内外部审计 | #2 附件 | 备注 | 提交 | 暂存
+         即流程是两步：创建问卷（选报表）→ 提交 → 报表填写 → 再提交/暂存。
+         另：录制里 agent 随后点了 `Close this dialog`（把填写表单关掉）= 放弃创建，
+         所以列表始终只有 1 条 T-Q-4（并不是提交成功）。
+         断言已改为：
+           1) 可见文本“报表填写” 出现
+           2) css=.el-dialog:visible:has-text("报表填写") 包含 T-Q-4
+         （不能直接用 .el-dialog:visible —— 创建问卷那个对话框没关，会命中 2 个元素）
+         同时新增断言类型 `toBeHidden`（types.ts / runner.ts）。
+         修订后：pnpm case:run 2029-TQ4 → PASSED (3.1s)。
+      19) 新增 toggle 动作（开关类控件）：
+         问题：先前用例用 click 点开关，再断言 `.el-switch.is-checked` 数量 == 1。
+         这只在“初始为关”时成立：跑第二次时开关已开，点一下变关，断言就失败——
+         所谓“保持开”其实是断言写死了绝对状态，不是控件真会锁定。
+         现在改为 action kind = "toggle"：
+           1) 读当前状态（aria-checked，或 class 含 is-checked）
+           2) 点击
+           3) 校验状态确实翻转（开→关 / 关→开 都算对）；没翻转就报 toggle did not change state
+         实测：2029-TQ4-approval 连续跑两次，两次都 PASSED（第一次 关→开，第二次 开→关）。
+         注：控件是 Element Plus 的 `.el-switch`；role=switch 那个 aria 节点不可见，不能直接点。
+      20) 每个 case 自动生成 Windows 启动脚本：
+         保存用例时（writeCase）会在 `cases/<name>/` 里额外写 `<name>_start.cmd`，
+         内容（CRLF，含 chcp 65001 以免中文乱码）：
+           @echo off
+           chcp 65001 >nul
+           cd /d <repoRoot>
+           pnpm case:run <name> --headed --slow-mo 600 --step-delay 1500 --keep-open
+           pause
+         实现：store.ts 新增 renderStartCmd() / writeStartCmd()，并由 writeCase() 调用；
+         已导出，可批量回填历史用例（本次已对现有 11 个 case 全部补上）。
+         README.md 里也加了一行“Windows 双击启动：<name>_start.cmd”。
+         已验证：删掉某 case 的 cmd → 重新 writeCase → 文件自动重生成。
+      21) 修正“录制结论”解析 + 保留 agent 报告：
+         问题：一条分步报告里会出现多次 PASSED/FAILED，旧代码取第一个匹配，
+         于是 case.json 把失败记成了 TEST PASSED。
+         现在：
+           a) 优先取最后一个 `RESULT: TEST PASSED/FAILED`；没有则取最后一次 PASSED/FAILED
+           b) reason 会从最后一条带原因的失败行提取（跳过 RESULT 行本身）
+           c) 新增 `source.agentReport`（完整最终报告，≤ 4000 字），并写进 README 的
+              “## 录制时 agent 的报告” 小节
+         实测（会话 55911e63 重编）：verdict 由 TEST PASSED 修正为 TEST FAILED，
+         reason = “— 当前页面上的按钮只有：退出 / 创建报表 / 查询 / …”，
+         README 能看到第1/2/3 步的 PASSED/FAILED 与 RESULT 行。
+         注：重放时不跑模型，所以那些行**不会**出现在 case:run 的输出里；
+         重放输出仍是 runner 自己打的 ✔/✘ action/assert 行。
+      22) 结论改为「聚合判断」（用户要求）：
+         规则：扫描所有 TEST PASSED / TEST FAILED ——
+           - 只要有一条 FAILED → 整体 TEST FAILED，reason 取最后一条带原因的失败行
+           - 全部都是 PASSED → 整体 TEST PASSED
+         （不再依赖 RESULT 行，也不再取“第一条/最后一条”作为整体结论。）
+         同时：agentReport 改为拼接**所有**含 PASSED/FAILED 的 assistant 文字，
+         而不是只取最后一条 —— 模型分多轮输出时也能完整保留。
+         实测：
+           - 55911e63（1 passed + 2 failed）→ verdict=TEST FAILED、reason 带具体原因、报告 7 行
+           - 42bf977c（全 passed）→ verdict=TEST PASSED（用 --no-llm 干跑验证，未落盘）
+      23) 新增 optional 动作 + 从提示词补全“试错步骤”（用户需求）：
+         背景：弱模型常是“看一眼快照→判定不存在→直接 echo FAILED”，根本**不发 click**，
+         所以录制里没有可回放的试错动作（例：55911e63 只有 goto + 3 个 echo）。
+         做法：
+         a) CompiledAction 新增 `optional?: boolean`；runner 遇到 optional 动作：
+            超时与普通动作一致（默认 20s，可用 optionalTimeoutMs 覆写），
+            失败则标记 “[optional] [SKIPPED]” 并继续，不计失败。
+         b) 编译器新增 synthesizeOptionalActions()：从提示词里识别
+            “点击/单击/进入/打开 + 引号里的名字”，若已有动作没覆盖它，就补一条
+            `{kind:"click", locator:{by:"text"}, optional:true}`，插在最后一个 goto 之后（≤ 6 条）。
+         效果（55911e63 重编）＋实测：
+           1. goto …
+           2. click text="问卷管理"  [optional]  → SKIPPED (20s)
+           3. click text="导出为 PDF" [optional] → SKIPPED (20s)
+           4. assert Total 可见
+           → PASSED（skipped 2，总耗约 41s）
+         反向验证：把第 2 步临时改成真实存在的“报表管理”→ 实际点击成功（33ms，
+         skipped 降为 1），证明“将来真加了该菜单/按钮，同一条 case 会自动点击”。
+      24) optional 动作升级（用户要求的第 1、3 项）：
+         a) 动作新增 `fallbacks?: LocatorSpec[]` —— 主定位失败后依次尝试备用定位；
+            runner 用 withFallbacks() 统一处理。
+         b) 合成时改为“role 优先 + 文本兜底”：
+            - 点击“X”→ role=button[name=X]，fallback text=X
+            - 进入“X”→ role=menuitem[name=X]，fallback role=link → text=X
+            - 选择“X”→ text=X，fallback role=option
+            - 在“字段”里填入 V → role=textbox[name=字段]，fallback placeholder
+            （所以第 1 项：不再只合成 click，fill/选项选择也能补；
+              第 3 项：不再一律按文本，图标旁的语义控件优先。）
+         c) 超时预算共享：一个步骤的 20s 平摊给所有候选（每候选至少 1.5s），
+            避免 3 个候选变成 60s。
+         实测（55911e63 重编 + 跑）：
+           - 现在（两个都不存在）：每步 20s，共 41s，PASSED [skipped 2]
+           - 把第 2 步改为真实存在的“报表管理”：role=menuitem 主定位直接命中（36ms），
+             总耗 21s，skipped 降为 1
+      25) 方案 A：编译后自动试跑校验断言（case-compile.mjs）：
+         编译完成后（未经 --no-verify），会真实执行一次这条用例（headless），
+         逐条打印动作/断言结果，并单独提示“哪些断言没过”：
+           ▶ 试跑校验（会真实执行一次这条用例）…
+             ✔ 1. action: goto …
+             ✘ 8. assert: toBeVisible(role=switch name="审批人是自己")
+           ⚠ 断言校验：1 条断言没能通过……建议先改掉再保存。
+         参数：
+           --no-verify          跳过试跑
+           --strict-assertions  有断言没过就拒绝保存（退出码 7）
+         试跑结果写进 case.json 的 `compile.verify = {ranAt, passed, steps[]}`。
+         试跑超时固定 15s（不受 --timeout 影响，后者是编译期模型调用的预算）。
+         实测（会话 0376cd88 用 kimi-k3 编译）：6 条断言中第 5 条
+         `role=switch name=审批人是自己` 试跑失败 —— 正是已知的“Element Plus aria switch
+         节点不可见”问题，证明这道校验能拓到“编造/不可执行”的断言。
+      26) 方案 B'：分支写进 `branches.json`（case.json 结构不变）：
+         新增：
+           - `packages/core/src/compiler/branches.ts`：从提示词的
+             “如果第N步是 TEST PASSED / FAILED” 约定里解析出条件与两条分支
+           - `packages/core/scripts/case-run-branch.mjs`（pnpm case:run-branch）：
+             先开浏览器探一下条件元素在不在（count，不等 20s），再跑对应分支
+           - store.writeCase 会多生成 `<用例>/branches.json`，并把 `_start.cmd`
+             改成调用 `case:run-branch`
+         编译期：检测到分支后，case.json **只保留公共动作**（如 goto），
+         then/else 写入 branches.json；分支断言可用 `thenAssertions` /
+         `elseAssertions` 覆盖（不填则沿用 case.json 的）。
+         实测（会话 041594e1 → branch-test）：
+           - 条件：role=menuitem name=问卷管理
+           - 当前环境不可见 → else → 点问卷审批 → PASSED (1.2s)
+           - 临时把条件改成真实存在的“报表管理” → then → 点它 + goto bing →
+             配 thenAssertions(#sb_form) → PASSED (2.1s)
+         代价：探针会多开一次浏览器（+3~5s）；分支跳转到其他站点时，
+         原 case.json 的断言会不适配，需用 then/elseAssertions 分开写。
+         注：你现有的 case-05.md / case-06.md 与已有 case.json **未动**；
+         已经编好的用例也不会自动获得 branches.json（需重新编译）。
+      27) B' v2：让 agent 运行时“报决策”（DECISION 行）—— 多分支/嵌套的基础：
+         背景：仅靠解析中文提示词，多个分支点会被合并（已实测：两个分支点变成
+         一对 then/else，第二个条件完全丢失）；嵌套结构也表达不了。
+         做法：
+         a) pw-cli.agent.md 新增「DECISION RECORDS」规则 —— 模型遇到条件步骤时，
+            先输出一行（包含**两条分支**，不只它走的那条）：
+              DECISION|check=问卷管理|found=false|then=click 问卷管理; goto https://cn.bing.com/|else=click 问卷审批
+            动作词表很小：click <text> / goto <url> / fill <field>=<value>，用 ; 分隔。
+         b) 新增 compiler/decisions.ts：解析这些行 → 分支节点（含 observed）。
+         c) branches.json 升级为 v2：
+              { schema:".../2", nodes:[ {condition, then:{actions,nodes}, else:{actions,nodes}} ] }
+            —— 多行 DECISION → 多个节点（按顺序），结构上也能容纳嵌套。
+            v1 文件在运行时仍兼容（读时包成单节点）。
+         d) case-run-branch.mjs 改写为递归解释器：逐节点探测 → 跑选中块
+            （支持块内再嵌套 nodes）→ 最后跑断言；支持 optional / fallbacks /
+            toggle / keep-open / slow-mo / step-delay。
+         e) compiler/index.ts 优先用 DECISION 生成分支，没有则回退到提示词解析；
+            agentReport 上限提到 8000 字并把**所有** agent 文本拼进去，
+            以免 DECISION 行被过滤掉。
+         离线验证（未跑真实用例）：2 条 DECISION 行 → 2 个节点（各自 then/else 正确）；
+         无 DECISION 时回退成 1 个节点（source=prompt）。
+         注意：需重启桌面应用（agent 提示词只在启动时加载）。
+      28) 方案 A 落地：分支内联进 case.json（用户要“一份 json 包含全部步骤”）：
+         a) types.ts 新增动作 `if`：`{ kind:"if", condition:{locator,timeoutMs},
+            then:[actions], else:[actions] }`，**可嵌套**（then/else 里可再放 if）。
+         b) runner.ts 动作执行改为**递归**（executeActions），遇到 if 先 count 探测
+            再跑对应块；`pnpm case:run` 原生支持，无需 run-branch。
+         c) compiler/index.ts：检测到分支后直接生成 if 动作插入 actions，
+            不再写 branches.json。
+         d) store.ts：新用例不再写 branches.json；若目录里残留旧文件则**删除**，
+            以免启动脚本误用 run-branch。
+         e) 旧兼容：已有带 branches.json 的用例仍可用 `pnpm case:run-branch`；
+            case-run-branch.mjs 保留。
+         离线验证（会话 041594e1，未跑真实用例）：
+           actions = [ goto app, if(menuitem 问卷管理, then=[click 问卷管理, goto bing],
+                                   else=[click 问卷审批]) ]
+           note = “检测到分支：已内联 1 个 if 块进 case.json（保留 1 个公共动作）”
+
+====================================================================
+配合关系一览
+====================================================================
+- content-null-change.patch + rollback-content-null.cmd
+  + rollback-content-null.config
+      → 三者配套，专门给 promptwright 装/卸「content:null 改写代理」功能。
+- Modelfile.qwen3.5-agent-v2
+      → 独立的一项，只调本地 Ollama 模型的采样参数，与前三个无直接关系。
+- agent-timeout-change.patch
+      → 独立的一项，只放宽 3 个超时数字；与 content:null 改写代理无关。
+        与 Modelfile 是「速度 / 兜底」两种不同手段：Modelfile 让模型跑得更快，
+        本补丁只是把超时墙往后挪，两者可同时使用。
+- case-compiler.patch
+      → 独立的一项，新增「录制 → 编译 → 无 LLM 重放」能力。
+        与 agent-timeout-change 有协同：超时放宽后，慢模型才有机会把一次用例跑完，
+        跑完的会话才能被编译成 case。
+      29) 编译备注（notes）折叠：README 不再被 echo/powershell 刷屏
+         a) 问题：录制会话里大量非浏览器命令（模型用 echo / powershell
+            Write-Host 打印步骤结果、playwright-cli find 探元素、attach 建会话），
+            以前每条都记一条 note —— 一个用例能堆到 56 条，淹没真正有用的信息。
+         b) 新增 packages/core/src/compiler/notes.ts：
+            - foldNotes(notes) -> { key[], noiseSummary }
+            - 噪音判定前缀：skipped command without replayable Playwright code: /
+              skipped non-browser tool: / skipped (no result recorded): /
+              skipped attach (session setup)
+            - 按命令名分桶计数（echo / powershell / cmd / find / other / attach）
+            - key 里去重完全相同的 note（保留首次出现顺序）
+            - foldedNoteList(notes) 返回 [...key, noiseSummary] 供 case.json 使用
+         c) index.ts：写入 case.json 前用 foldedNoteList 折叠；关键 note 原样保留。
+         d) store.ts：README「编译备注」渲染时也折叠（对老用例同样生效），
+            噪音行用 <sub> 小字显示，关键项永远排在前面。
+         实测（用例 case-e741364b-2026-11-03，未跑真实用例，仅离线渲染）：
+           原始 56 条 → 4 条
+             - skipped FAILED command (inner ok=false): powershell ...
+             - 检测到分支：已内联 1 个 if 块进 case.json（保留 1 个公共动作）
+             - dropped tautology: text("No Data") == "No Data"
+             - <sub>skipped 53 non-browser commands (44 powershell, 7 echo, 1 attach, 1 other)</sub>
+      30) 分支提示词支持「两个及以上二选一步骤」（case-07 场景）
+         a) 问题：parseFromPrompt 只按第一个“如果第N步是 TEST PASSED/FAILED”建一个节点，
+            第二个分支步骤的条件与动作被合并进同一个 then/else，语义错乱。
+         b) branches.ts：条件按“第N步”分组（consecutive hits 同号即同组），
+            每组各生成一个 BranchNode；node 数量 >1 时 note 写
+            “N branch nodes derived from prompt”。
+         c) 新增提示词约定（可选，但推荐）：
+              判断依据：页面上是否出现“重新打开”按钮
+            写在分支步骤标题下面。解析时优先用它做 probe；没有才退回
+            “第N步自己的动作 locator”（那个往往是输入框，探不出东西）。
+         d) parseActionLine 取名词改为“引号里紧挨着【按钮】的那个”：
+            例 `点击该行（状态列显示“已关闭”）的“查看”按钮` 以前取到“已关闭”，
+            现在取“查看”。
+         e) 只有 probe 是 menuitem 时才自动补一次“先点开它”的动作；
+            button 类条件不再补（防止误点“重新打开”这类危险按钮）。
+         f) 扫描分支块遇到下一个“如果第N步是”立即停止，else 的动作不会漏进 then。
+         离线验证（未跑真实用例）：
+           case-07.md -> 2 个节点
+             node1 cond=button:查看      then=[click 查看]        else=[click 创建报表]
+             node2 cond=button:重新打开  then=[click 查看]        else=[click 查询]
+           case-06.md -> 仍 1 个节点（向后兼容）
+             cond=menuitem:问卷管理 then=[click 问卷管理, click 问卷审批] else=[goto Bing]
+      31) 行内重复按钮导致 strict mode violation（“点查看卡住”）
+         a) 现象：重放时走到“点击查看”这一步就失败/卡住，控制台像是超时。
+         b) 根因：表格每行都有同名按钮（查看 / 编辑 / 删除 / 填报 / 关闭…），
+            locatorForSpec 生成 getByRole('button',{name:'查看'}) 会命中 19 个元素，
+            Playwright 抛 "strict mode violation: resolved to 19 elements"，
+            动作步骤直接失败（实测 count = 19）。
+         c) runner.ts withFallbacks：动作定位器在 count() > 1 时自动取 .first()；
+            断言仍用完整定位器（否则 toHaveCount 会失效）。
+            只影响动作，不影响断言，也不改变单元素时的行为。
+         d) 症状对比：0 个元素仍然照旧等待超时（真正的“没这个按钮”），
+            多个元素现在点第一个，不再报 strict 错误。
+      32) 分支块里出现“没人让它点的按钮”（重新打开）与无法重放的 ref
+         a) 现象：执行到提示词第 4 步，脚本自己点了“重新打开”按钮，用户从没下过这个指令。
+         b) 根因 1：decisions.ts 解析 DECISION 行时，如果 then 里没有点 check 元素，
+            会自动**补一个 click <check>**（“命中了就先点它”）。示例 DECISION 的
+            check=重新打开，于是 then 被塞进 click 重新打开 —— 一个会改数据的动作。
+         c) 根因 2：DECISION 里模型写的是 click e111（Playwright 快照 ref），
+            换一次会话 ref 就指向别的东西，重放毫无意义。
+         d) 修复：
+            - 删除 decisions 路径的“自动补点击”（branches 提示词路径只保留菜单项补点击）。
+            - parseActionPhrase 过滤 ref 名（/^e\d+$/i）→ 直接丢弃。
+            - 新增 DESTRUCTIVE_NAMES 黑名单：重新打开/关闭/删除/审批通过/审批拒绝/
+              提交/暂存/保存/应用/生成并下载/退出 —— 分支块里的这类动作一律丢弃，
+              不再“替用户点头”。
+            - 新增 pruneDanglingDismiss：如果一个块里只剩 取消/关闭/确定关闭/
+              Close this dialog，说明它要关的弹窗根本没打开（模型幻觉），整块清空，
+              避免凭空点“取消”导致步骤失败。
+         验证（离线，未跑真实用例）：
+           坏样本 DECISION|check=重新打开|found=true|then=click e111; click 取消|else=click 查询
+             -> then=[]  else=[click 查询]        （不再点重新打开，也不点 e111）
+           正常样例 then=click 查看; click 导出 XML 报表 -> 原样保留
+           case-07 提示词 -> node1 then=[导出XML报表, 取消] else=[创建报表, 取消]
+                            node2 then=[填报, Close this dialog, 确定关闭]
+                                  else=[创建问卷, 取消]
+      33) 分支锚定：录制没到达的分支不再内联（“跑到问卷填报就卡住”）
+         a) 现象：重放到第 6 个动作卡住不动（每个候选等 20s）。
+            case.json 里有两个 if，第二个 if 的 else 是 click 创建问卷，
+            但此时页面还停在“报表管理”——按钮根本不存在，只能等到超时。
+         b) 根因 1（编译）：分支节点全部无条件内联，哪怕录制过程从没进过那个页面。
+            提示词里第 9 步的分支照样生成了 if，运行时自然点不到元素。
+         c) 根因 2（放置）：以前只保留“第一个分支前的动作 + 所有 if”，
+            分支之间的线性动作（如进入问卷填报、查询后点查看）被整段丢掉。
+         d) 修复（compiler/index.ts）：
+            - 给每个分支节点找“锚点”：从当前游标往后，第一条target 命中该节点
+              动作名的录制动作；找不到 = 录制没走到这个分支 → 跳过并记一条
+              “跳过 N 个录制中从未到达的分支”。
+            - 线性动作按锚点分段保留：分支前的、分支之间的、最后一段，
+              都会按原顺序留下（重复命中分支目标名的动作除外）。
+            - 锚点匹配排除通用名词（取消/关闭/确定关闭/Close this dialog），
+              否则“取消”会把毫不相干的分支认领成已到达。
+         e) 修复 2（运行时，agent-timeout-change.patch）：
+            模型常写一句总结（“TEST PASSED: 报表管理页面功能验证完成…”）就想收工。
+            分步提示词下，散文式收尾现在会被追问最多 2 次
+            （“不要用总结代替步骤结果”），再不听才停。
+         离线验证（session 5de67e3e，未跑真实用例）：
+           1 goto  2 click 报表管理  3 fill 报表代码  4 click 查询
+           5 IF 重新打开 then=[导出XML报表, 取消] else=[创建报表, 取消]
+           6 click 查看
+           note: 已内联 1 个 if 块，跳过 1 个录制中从未到达的分支
+         （对照 session 3d9cc64b：仍内联 1 个 if，后面的 导出XML报表/取消/查看 都保留）
+      34) 修第 33 条矫枉过正：分支一个都不许丢（“怎么少了那么多分支”）
+         a) 现象：第 33 条改成“没锚点的分支直接跳过”后，新 case.json 只剩 0~1 个 if，
+            用户明确要求的分支被吃掉了 —— 比“卡住”更不可接受。
+         b) 原因：锚点匹配用字符串全等，提示词写“导出XML报表”、DECISION/录制写
+            “导出 XML 报表”（带空格）就匹配不上，于是好好的分支被判为“从未到达”。
+         c) 修复 1（匹配）：target 名统一做 去空白 + 小写 归一化后再比较。
+         d) 修复 2（不丢分支）：所有分支节点一律内联；录制中确实没走到的那些，
+            动作自动加 optional（找不到就跳过），不再让整条分支消失。
+            备注会写“（其中 N 个录制时没走到，动作已标记 optional…）”。
+         e) 修复 3（DECISION 不能吃掉提示词分支）：以前只要有 DECISION 行就只用
+            DECISION，模型只报了一个分支时，另一个分支直接从 case.json 消失。
+            现在两条来源合并：DECISION 优先，提示词派生节点按“条件元素名”去重后补进来。
+         离线验证（三份录制，均未跑真实用例）：
+           7a4766ff -> 2 个 if（第二个 optional）
+           5de67e3e -> 2 个 if（第二个 optional）
+           3d9cc64b -> 2 个 if（第二个 optional）
+      35) 修“查询点了也不继续 / 没有跳转到问卷填报 / 名字带空格点不中”
+         a) 现象：重放到 fill 报表代码 之后就不再往下走；case.json 里看不到任何
+            进入“问卷填报”的动作；分支里的“导出 XML 报表”点不中而超时。
+         b) 根因 1：上一版为了去重，把与分支目标同名的**线性动作直接删掉**，
+            其中就包括“取消”——它正是关闭「创建XML」弹窗的动作。弹窗没关，
+            后面的“查看”被遮罩挡住 → 超时。
+            修复：同名线性动作**保留**并标记 optional（真做过就照做，重复了也不致命）。
+         c) 根因 2：有分支计划时 `synthesizeOptionalActions` 被整体跳过，
+            于是提示词里“进入问卷填报”“点击关闭→确定关闭”这些录制未覆盖的步骤
+            根本不会补进 case.json。
+            修复：合成始终执行；补出来的步骤按**提示词步号**插到正确位置
+            （关闭(5) → 确定关闭(5) → 导出为PDF(7) → 问卷填报(8) → IF 填报(9) → 报表审批(10)）。
+            合成动作名与已有动作同名时跳过，避免刷出一堆无用步骤。
+         d) 根因 3：DECISION 里写的是 “导出 XML 报表”（带空格），页面按钮是
+            “导出XML报表”，role=button name 全等匹配不上。
+            修复：名字含空格时先生成**去空格**的定位器，再回退到原写法。
+         e) 附带：optional 步骤的超时预算默认封顶 5 秒（原先会按整步超时 20s 等），
+            分支多、跳过多的用例不再显得“卡住”。
+         实测（会话 7a4766ff 重新编译后真跑，安全动作）：
+           1 goto 2 报表管理 3 fill T-B 4 查询 5 IF(重新打开)→then
+           6 导出XML报表 7 取消 8 取消(opt,跳过) 9 查看
+           10 Close this dialog 11 确定关闭 12 导出为PDF(opt,跳过)
+           13 问卷填报 14 IF(填报)→else 15 创建问卷 16 取消 17 报表审批
+           18 assert Total \d+ 可见
+           PASSED  14.5s（上一版 35.9s，且中途失败）
+         原 case.json 已备份为 case.json.bak-1146。
+      36) “把所有重新打开关掉后，脚本依然点导出XML报表”
+         a) 现象：环境里已经没有“重新打开”按钮了，重放却还是先点“导出XML报表”，
+            永远不走“创建报表”这条 else 分支。
+         b) 根因 1：录制走的是 then 分支（导出XML报表 + 取消），这两个动作同时
+            以**线性动作**留在 case.json 里，无条件执行，和 if 分支无关。
+            修复：锚定分支时，用 then/else 两个动作序列去匹配录制流，
+            匹配到多少就**吃掉多少**（cursor 跳过），线性流里不再留副本。
+            分支动作只由 if 控制，探测不到就老老实实走另一条。
+         c) 根因 2：DECISION 行常只写一侧（found=false 时 then= 空），
+            而提示词写了两侧。合并时 DECISION 节点把提示词节点挤掉，
+            于是 then 丢失 → 分支锚不上 → 录制动作又退回线性流。
+            修复：同条件的节点合并时，哪一侧为空就用提示词那一侧补齐。
+         实测（case-731fc101，环境已无“重新打开”，真跑，安全动作）：
+           1 goto 2 报表管理 3 fill 4 查询
+           5 IF 重新打开 → **else**
+           6 创建报表 7 取消
+           8 查看 9 Close this dialog 10 确定关闭
+           11 导出为PDF(opt,跳过) 12 问卷填报 13 IF 填报 → else
+           14 创建问卷 15 取消 16 报表审批 17 assert Total
+           PASSED 10.5s（改前：无条件先点导出XML报表，且 PASSED 21.7s）
+      37) 补丁包一致性检修（2026-11-10 16:55）
+         a) 发现：content-null-change.patch 与 case-compiler.patch 都改了
+            packages/core/src/index.ts 的同一行（startContentNormalizer 导出），
+            两个补丁**无论谁先谁后都冲突**，在新机器上直接打会失败。
+         b) 原因：case-compiler.patch 是从当前工作区生成的，已经包含 content-null
+            对 index.ts 的那一处改动；content-null 里那份就变成了重复补丁。
+         c) 处理：把 content-null-change.patch 里的 index.ts 那一段删掉
+            （由 case-compiler.patch 负责），原文件备份为
+            content-null-change.patch.bak-1655。新文件 20,688 字节。
+         d) 正确打补丁顺序（已在新 worktree 上验证三步全绿）：
+              1. content-null-change.patch
+              2. case-compiler.patch
+              3. agent-timeout-change.patch
+            打完得到 23 个文件（17 改 + 6 新增），与当前工作区逐文件比对一致
+            （忽略空白；已抽查 README / package.json / config/* / client.ts /
+             compiler/* / desktop 渲染层 / CasesPanel 共 18 个文件全部相同）。
+         e) 仍未覆盖：pnpm-lock.yaml（依赖锁变化 1106/962 行）。
+            新机器打完补丁后必须 pnpm install，不要指望 lock 一致。
+         f) 另注意：promptwright_modify 里只有 Modelfile.qwen3.5-agent-v2，
+            qwen3-8b-agent-v2 / v3 的 Modelfile 还在仓库根目录，复制时别漏。
+      38) 补包补齐（2026-11-10 16:57）
+         a) 把两份缺失的 Modelfile 复制进 promptwright_modify：
+              Modelfile.qwen3-8b-agent-v2（1,300 字节，num_ctx 16384）
+              Modelfile.qwen3-8b-agent-v3（2,112 字节，/no_think 烧进 TEMPLATE）
+         b) 同时复制 start-ollama.cmd（786 字节），里面带
+            PROMPTWRIGHT_PROVIDER_* 环境变量，等价于 config.yaml 的 provider 段。
+         c) 新增「新机部署步骤.txt」：基准 commit、三步补丁顺序、环境依赖、
+            Ollama 模型重建、config.yaml、启动方式、验收清单、8 条已知坑。
+         现在整个目录自带可独立部署所需的一切（除 pnpm-lock.yaml）。
+      39) 方案 B 落地：提示词即脚本（新增 compiler/script.ts）
+         a) 起因：被测系统的表单输入框没有可访问名，录制时 `fill <ref>` 被
+            playwright-cli 解析成 `#el-id-1234-567`（Element Plus 自动 id），
+            每次页面加载都重新编号 → 回放必然 0 命中 → “填不了表”。
+            另外 9B 在 104 栏表单上会跑偏、乱填、陷入 find 循环。
+         b) 新增 packages/core/src/compiler/script.ts：
+            直接解析提示词里的“动作：/断言：”行，按文档顺序生成 case.json，
+            完全不依赖录制动作。
+             动作：goto <url>
+             动作：click <选择器>        // role=button[name="暂存"] / css=.x>>y
+             动作：fill <选择器> <值>    // 选择器不允许有空格
+             动作：try click <选择器>    // 标记 optional，失败跳过不中断
+             断言：visible <选择器>
+             断言：count <选择器> = N
+             断言：text <选择器> = 值
+         c) 模式选择（CompileCaseOptions.mode）：
+              auto（默认）：提示词里有 ≥3 条“动作：”行时自动走脚本模式
+              script：强制脚本模式
+              record：强制录制模式（旧行为）
+            脚本模式下：跳过分支内联、跳过合成补步、跳过 el-id 清理与重排，
+            动作顺序 = 提示词顺序。
+         d) CLI：pnpm case:compile --prompt <file.md> [--yes] 直接以提示词为脚本；
+            另有 --script / --record 强制模式。
+         e) 顺带修复（录制路径，仍然保留）：
+            - extract 会拆掉 `powershell -Command "…"` / `cmd /c "…"` 外壳；
+            - `fill <css选择器> <值>` 行也会被编译成动作（即使提示词没强制脚本模式）；
+            - 绑定 `#el-id-…` 的动作在编译期直接丢弃（回放必然失效）；
+            - 「暂存/提交」自动排到动作列表最后，表单 fill 排到它前面；
+            - 合成补步上限 12 → 30。
+         实测（case-08d-script → cases/script-08d，真跑）：
+           23 个动作 + 2 条断言，**PASSED 7.6s**：
+             1 goto  2 click 问卷填报  3-4 开关两次  5 fill 报表代码 T-B-1
+             6 查询  7 上传附件(optional,跳过)  8 行内填报
+             9-22 十四条 fill（每条都命中 1 个输入框）
+             23 暂存  24-25 断言 创建问卷/查询 按钮可见
+         提示词：C:\Users\18901\Desktop\pw_prompts\case-08d-script.md
+      40) 录制模式也修好了（桌面「编译」按钮走的路径）
+         a) 现象：用 case-08d-lite 录制后，在桌面端点“编译”，case.json 里
+            「填报」排在“进入问卷填报”之前，还夹着“整行点击 / 弹窗标题点击”，
+            回放第 11 步就 12s 超时。
+         b) 修复 1：合成补步（录制里没做到的步骤）原来插在“最后一个 goto 之后”，
+            现已改为**追加到末尾**。之前的插法会把「填报」放到进入页面之前。
+         c) 修复 2：丢弃 role=row / cell / dialog / table 的点击
+            （模型点整行、点弹窗标题的产物，回放必然失败）。
+         d) 修复 3：用例末尾如果是「暂存/提交」，则丢弃 role=cell/row 的断言
+            （弹窗已关闭，这类断言必然超时；规则兜底生成的正是这种）。
+         实测（session 8ada5405 重新编译 → cases/case-8ada5405-2026-11-12）：
+           24 个动作 + 1 条断言，**PASSED 10.2s**：
+             goto → 问卷填报 → 开关×2 → fill 报表代码 → 查询
+             → 已关闭报表(点到但无副作用) → 上传附件(optional 跳过)
+             → 填报 → 14 条 fill → 暂存 → assert Total
+         另：脚本模式（第 39 条）四份用例均已实测通过：
+             script-08a 10.2s / script-08c 6.6s / script-08d 7.6s / script-08e 7.3s
+      41) 录制模式五项加固（②③④⑤ 落地）
+         ② #el-id 不再直接丢弃，能救的救回来（compiler/index.ts）：
+            - fill #el-id-1234-410  → .el-dialog:visible>>input.el-input__inner>>nth=<k>
+              （弹窗内第 k 个文本框；k 按录制顺序编号，标 optional）
+            - click #el-id-1234-422 label:has-text("是") → label:has-text("是")
+              （去掉死 id 前缀，保留可用的尾部选择器，标 optional）
+            实测该会话：19 个动作被改写、只剩 2 个无法改写被丢弃。
+         ③ 填写类提示词增加“分批”规则（case-08d.md / case-08d-lite.md）：
+            单步填很多栏目时每批 ≤20 栏，批间只用 find 定位，禁止整页 snapshot
+            （整页快照一次上万字符，几批就把 32k 上下文挤爆，规则会被挤掉）。
+         ④ pw-cli.agent.md 加强：
+            - DECISION RECORDS 改为 MANDATORY：带“如果/否则”的步骤必须先输出
+              DECISION 行再动手，没输出视为该步失败；
+            - 明确“必须作为助手文本输出，不能用 echo/命令打印”（打印的命令行编译器看不到）；
+            - 新增 TOOLING HYGIENE：禁止读 %TEMP% / .playwright-cli 文件；
+              大批量填写分批 + find 定位；点击超时后必须重新 snapshot 换新 ref。
+         ⑤ 新增 pnpm case:recompile <sessionId|latest> [--name X] [--list]
+            （packages/core/scripts/case-recompile.mjs）
+            不重跑模型，直接拿已有 events.jsonl 重新编译 —— 编译器规则改了可以
+            对同一份录制反复试，不用再让 AI 走一遍。
+         另修（同一轮）：打开弹窗的合成点击（填报/查看/创建报表/创建问卷）
+            现在会插到第一个“.el-dialog”动作之前，否则 32 条 fill 会在弹窗关闭时执行。
+         实测（session 8ada5405 用 case:recompile 重编 → 真跑）：
+            44 个动作 + 1 条断言，PASSED 18.5s（[skipped 3]）
+            其中 19 个 salvaged 选择器生效，14+ 条 fill 全部命中。
+      42) 失败步骤也要留在脚本里（“以后功能加上就能跑通”）
+         a) 需求：某步失败要先放过、继续下一步；但失败的这一步必须记进 case.json，
+            这样等功能上线后，同一条脚本自动就能点通，不用重录。
+         b) 之前的做法：命令失败（res.ok=false）就直接 skip —— 因为失败命令没有
+            “### Ran Playwright code” 输出，编译不出动作，这一步彻底消失。
+         c) 现在（extract.ts 新增 actionFromCommand）：
+            失败命令改为从**命令字符串本身**还原动作，并标记 optional：
+              click <文字>            -> { kind:"click", locator:{by:"text", …}, optional:true }
+              click role=button[name="X"] -> role 定位
+              click css=.a>>.b        -> css 定位
+              fill  <css选择器> <值>   -> css fill（多输入框场景）
+            note 会写 “FAILED step kept as optional: …”，README 里能看到。
+            效果：今天跑是 [SKIPPED]，功能上线后同一个动作直接成功，用例自然变绿。
+         d) 配套：case-09.md 的执行规则明确写两条——
+            “某步失败先放过、继续下一步，最多试 1 次” +
+            “失败的那一步也要真实动手试一次（编译器才能把它记成 optional）”。
+         实测（session 8ada5405 重编）：出现
+            FAILED step kept as optional: playwright-cli … fill ".el-dialog:visible>>…"
+         且 optional 动作清单里包含 暂存/填报/上传附件 等步骤。
+         提示词：C:\Users\18901\Desktop\pw_prompts\case-09.md（20,401 字节，40 步，不含填表）
+      43) 不想写断言？可以只用自然语言（--no-assertions）
+         a) 需求：提示词只写自然语言（动作/成功判据/失败输出），不写 `断言：` 行。
+         b) 问题：不写断言时编译器会用“规则兜底”猜断言，猜出来的往往是
+            toHaveCount(cell "T-B-1") == 1 这种依赖当前页面的断言 —— 用例结束在
+            别的模块时必然超时，看着像“又失败了”。
+         c) 实现：CompileCaseOptions.assertions = "auto" | "none"；
+            CLI 增加 `--no-assertions`。选 none 时断言数组为空，
+            PASS 的含义变成“所有动作都执行成功（含 optional 跳过）”。
+         d) 运行器本来就有兜底提示：跳过 N 步且无断言时会打印
+            “⚠ 本用例跳过了 N 步，且没有任何断言 —— 这个 PASSED 不代表功能正确。”
+         实测（case-09 提示词 + session 628bcf62）：
+            --no-assertions → actions 26 / asserts 0 → PASSED 51s [skipped 14]
+            （同用例带 2 条提示词断言 → PASSED 50s；不带断言修复前因
+             cell(T-B-1) 断言超时而 FAILED）
+         建议：纯自然语言可以用，但最好保留 1~2 条“便宜”的断言
+            （例如 `断言：visible role=button[name="查询"]`），否则 PASS 无法证明页面正确。
+         另：optional 步骤默认超时 5s → 2s（runner.ts），同样用例省 ~27s。
+      44) 桌面端也能“不生成断言”了
+         a) 需求：纯自然语言作者不想写断言，希望桌面「编译」按钮也支持。
+         b) 改动：
+            - main/index.ts：cases:compile 增加 noAssertions?: boolean，
+              传给 compileCaseDraft 的 assertions: "none" | "auto"；
+            - preload.ts + renderer/global.d.ts：类型同步加 noAssertions；
+            - CasesPanel.tsx：工具栏在「仅规则」左侧新增复选框「不生成断言」，
+              勾上后编译最新会话不带任何断言。
+         c) 构建：pnpm --filter @promptwright/core build ✅、
+            pnpm --filter @promptwright/desktop build:renderer ✅（9.43s）。
+         用法：桌面 Cases 面板 → 勾「不生成断言」→ 编译最新会话；
+               或 CLI 加 --no-assertions。

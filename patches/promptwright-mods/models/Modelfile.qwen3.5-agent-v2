@@ -1,0 +1,18 @@
+# Promptwright agentic tool-use tuning for qwen3.5:9b
+# Goal: stable multi-step OpenAI tool_calls in the Playwright agent loop.
+# Changed vs the old qwen3.5:9b-agent:
+#   presence_penalty 1.5 -> 0     (1.5 discouraged the repeated "emit a tool call" pattern
+#                                  and made the loop die after step 2)
+#   temperature      0.6 -> 0.2   (deterministic action selection)
+#   top_k             20 -> 40    (less aggressive truncation)
+#   repeat_penalty   1.1 -> 1.05  (mild; let the model repeat tool-call structure)
+#   num_ctx kept at 32768
+FROM qwen3.5:9b
+RENDERER qwen3.5
+PARSER qwen3.5
+PARAMETER num_ctx 32768
+PARAMETER temperature 0.2
+PARAMETER top_p 0.9
+PARAMETER top_k 40
+PARAMETER presence_penalty 0
+PARAMETER repeat_penalty 1.05

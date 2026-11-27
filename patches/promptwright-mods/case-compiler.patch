@@ -1,0 +1,4623 @@
+diff --git a/package.json b/package.json
+index 4bd2b05..5dbe72e 100644
+--- a/package.json
++++ b/package.json
+@@ -24,9 +24,14 @@
+     "test:e2e:smoke": "pnpm --filter @promptwright/desktop test:e2e:smoke",
+     "test:e2e:execution": "pnpm --filter @promptwright/desktop test:e2e:execution",
+     "clean": "pnpm -r clean",
++    "case:compile": "node packages/core/scripts/case-compile.mjs",
++    "case:run": "node packages/core/scripts/case-run.mjs",
++    "case:list": "node packages/core/scripts/case-list.mjs",
+     "typecheck": "pnpm -r typecheck",
+     "sync:versions": "node scripts/sync-versions.js",
+-    "version:increment": "node scripts/version-increment.js"
++    "version:increment": "node scripts/version-increment.js",
++    "case:run-branch": "node packages/core/scripts/case-run-branch.mjs",
++    "case:recompile": "node packages/core/scripts/case-recompile.mjs"
+   },
+   "keywords": [
+     "promptwright",
+diff --git a/packages/core/scripts/case-compile.mjs b/packages/core/scripts/case-compile.mjs
+new file mode 100644
+index 0000000..af69b65
+--- /dev/null
++++ b/packages/core/scripts/case-compile.mjs
+@@ -0,0 +1,380 @@
++#!/usr/bin/env node
++/**
++ * Compile a recorded agent run into a deterministic case, with a human review step.
++ *
++ *   pnpm case:compile --session 98d3d6ed                 # interactive: review, then save
++ *   pnpm case:compile --session latest --name clss-tb999 --yes   # non-interactive
++ *   pnpm case:compile --session latest --no-llm           # rules only (no model)
++ *
++ * Reads  <home>/.copilot/session-state/<id>/events.jsonl
++ * Writes cases/<name>/{case.json, README.md}  — only after you confirm.
++ */
++
++import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
++import { spawnSync } from "node:child_process";
++import { createRequire } from "node:module";
++import { createInterface } from "node:readline/promises";
++import os from "node:os";
++import path from "node:path";
++import { fileURLToPath, pathToFileURL } from "node:url";
++
++const require = createRequire(import.meta.url);
++const __dirname = path.dirname(fileURLToPath(import.meta.url));
++const REPO_ROOT = path.resolve(__dirname, "..", "..", "..");
++const CASES_ROOT = path.join(REPO_ROOT, "cases");
++const IS_WINDOWS = process.platform === "win32";
++
++/* ------------------------------ args ------------------------------ */
++function parseArgs(argv) {
++  const out = { _: [] };
++  for (let i = 0; i < argv.length; i++) {
++    const a = argv[i];
++    if (!a.startsWith("--")) {
++      out._.push(a);
++      continue;
++    }
++    const key = a.slice(2);
++    const next = argv[i + 1];
++    if (next && !next.startsWith("--")) {
++      out[key] = next;
++      i++;
++    } else {
++      out[key] = true;
++    }
++  }
++  return out;
++}
++
++const args = parseArgs(process.argv.slice(2));
++if (args.help) {
++  console.log(`Usage: pnpm case:compile --session <id|latest> [--name <name>] [--yes|--no-llm]
++  [--provider-url <url>] [--provider-model <model>] [--provider-key <key>] [--timeout <seconds>]
++  [--no-verify] [--strict-assertions]
++  [--prompt <file.md>] [--script|--record] [--no-assertions]
++
++  --prompt <file.md>  直接用该提示词当脚本（动作/断言都来自提示词，忽略录制动作）
++  --script            强制脚本模式（提示词来自会话）
++  --record            强制录制模式（忽略提示词里的 动作： 行）
++  --no-assertions     不生成任何断言：用例 PASS 只代表“动作全部执行成功”（纯自然语言用法）`);
++  process.exit(0);
++}
++
++const assumeYes = Boolean(args.yes || args.y);
++const useLlm = !args["no-llm"];
++
++/* --------------------------- session dir --------------------------- */
++const sessionRoot = path.join(os.homedir(), ".copilot", "session-state");
++
++function listSessions() {
++  if (!existsSync(sessionRoot)) return [];
++  return readdirSync(sessionRoot, { withFileTypes: true })
++    .filter((e) => e.isDirectory())
++    .map((e) => {
++      const dir = path.join(sessionRoot, e.name);
++      const events = path.join(dir, "events.jsonl");
++      let mtime = 0;
++      try {
++        mtime = statSync(events).mtimeMs;
++      } catch {}
++      return { id: e.name, dir, events, mtime };
++    })
++    .filter((s) => existsSync(s.events))
++    .sort((a, b) => b.mtime - a.mtime);
++}
++
++function resolveSession(wanted) {
++  const all = listSessions();
++  if (all.length === 0) throw new Error(`no sessions under ${sessionRoot}`);
++  if (!wanted || wanted === "latest") return all[0];
++  const matches = all.filter((s) => s.id === wanted || s.id.startsWith(wanted));
++  if (matches.length === 0) throw new Error(`no session matching "${wanted}"`);
++  if (matches.length > 1) {
++    throw new Error(
++      `ambiguous session "${wanted}": ${matches.map((m) => m.id.slice(0, 8)).join(", ")}`
++    );
++  }
++  return matches[0];
++}
++
++/* ---------------------------- provider ---------------------------- */
++function readProviderFromConfig() {
++  const candidates = [
++    path.join(os.homedir(), "AppData", "Roaming", "Promptwright", "config.yaml"),
++    path.join(os.homedir(), "AppData", "Roaming", "promptwright", "config.yaml"),
++    path.join(REPO_ROOT, "promptwright.config.yaml"),
++  ];
++  for (const f of candidates) {
++    if (!existsSync(f)) continue;
++    try {
++      const { parse } = require("yaml");
++      const cfg = parse(readFileSync(f, "utf-8"));
++      const p = cfg?.provider;
++      const envKey = process.env.PROMPTWRIGHT_PROVIDER_API_KEY;
++      if (p?.baseUrl && p?.model) {
++        return {
++          baseUrl: p.baseUrl,
++          model: p.model,
++          apiKey: p.apiKey || envKey,
++          source: f,
++        };
++      }
++    } catch {}
++  }
++  return undefined;
++}
++
++function resolveProvider() {
++  const baseUrl = args["provider-url"] || process.env.PROMPTWRIGHT_PROVIDER_BASE_URL;
++  const model = args["provider-model"] || process.env.PROMPTWRIGHT_PROVIDER_MODEL;
++  const keyFlag = ["provider", "key"].join("-");
++  const token =
++    args[keyFlag] ||
++    process.env.PROMPTWRIGHT_PROVIDER_API_KEY ||
++    process.env.PROMPTWRIGHT_PROVIDER_BEARER_TOKEN;
++  if (baseUrl && model) return { baseUrl, model, apiKey: token, source: "cli/env" };
++  return readProviderFromConfig();
++}
++
++/* ---------------------------- rendering ---------------------------- */
++function locatorText(spec) {
++  if (spec.by === "role") return `role=${spec.role}${spec.name ? ` name="${spec.name}"` : ""}`;
++  if (spec.by === "text") return `text=${spec.regex ? `/${spec.text}/` : `"${spec.text}"`}`;
++  if (spec.by === "label") return `label="${spec.label}"`;
++  if (spec.by === "placeholder") return `placeholder="${spec.placeholder}"`;
++  return `css=${spec.selector}`;
++}
++
++function printCase(c) {
++  console.log(`\n▶ 用例名: ${c.name}`);
++  console.log(`  来源会话: ${c.source.sessionId}`);
++  if (c.source.verdict) console.log(`  录制结论: ${c.source.verdict}`);
++
++  console.log(`\n▶ 动作 (${c.actions.length})`);
++  c.actions.forEach((a, i) => {
++    if (a.kind === "goto") console.log(`  ${i + 1}. goto ${a.url}`);
++    else if (a.kind === "raw") console.log(`  ${i + 1}. ⚠ raw: ${a.command}`);
++    else {
++      const val = "value" in a && a.value !== undefined ? ` = ${JSON.stringify(a.value)}` : "";
++      console.log(`  ${i + 1}. ${a.kind} ${locatorText(a.locator)}${val}`);
++    }
++  });
++
++  console.log(`\n▶ 断言 (${c.assertions.length})`);
++  c.assertions.forEach((a, i) => {
++    const loc = locatorText(a.locator);
++    if (a.kind === "toHaveText") console.log(`  A${i + 1}. ${loc} 文本 == ${JSON.stringify(a.expected)}`);
++    else if (a.kind === "toContainText") console.log(`  A${i + 1}. ${loc} 包含 ${JSON.stringify(a.expected)}`);
++    else if (a.kind === "toHaveCount") console.log(`  A${i + 1}. ${loc} 数量 == ${a.expected}`);
++    else console.log(`  A${i + 1}. ${loc} 可见`);
++  });
++
++  if (c.compile.notes.length) {
++    console.log(`\n▶ 编译备注`);
++    c.compile.notes.forEach((n) => console.log(`  - ${n}`));
++  }
++}
++
++/* ------------------------------ main ------------------------------ */
++await (async () => {
++const { compileCaseDraft, writeCase } = await import(
++  pathToFileURL(path.join(REPO_ROOT, "packages", "core", "dist", "compiler", "index.js")).href
++);
++
++function openInEditor(file) {
++  const editor = process.env.EDITOR || process.env.VISUAL || (IS_WINDOWS ? "notepad" : "vi");
++  const res = spawnSync(editor, [file], { stdio: "inherit" });
++  if (res.error) throw new Error(`failed to open editor "${editor}": ${res.error.message}`);
++}
++
++try {
++  const session = resolveSession(args.session);
++  const provider = useLlm ? resolveProvider() : undefined;
++
++  console.log(`▶ session : ${session.id}`);
++  console.log(`  events  : ${session.events}`);
++  console.log(
++    `  provider: ${provider ? `${provider.model} @ ${provider.baseUrl} (${provider.source})` : "none (rules)"}`
++  );
++
++  // 方案 B：可以直接用一份提示词文件当脚本（动作 + 断言都由提示词决定）
++  let steps;
++  let mode;
++  if (args.prompt) {
++    const promptPath = path.isAbsolute(args.prompt) ? args.prompt : path.resolve(process.cwd(), args.prompt);
++    const text = readFileSync(promptPath, "utf-8");
++    steps = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
++    mode = "script";
++    console.log(`  prompt  : ${promptPath}（${steps.length} 行，脚本模式）`);
++  }
++  if (args.script) mode = "script";
++  const assertions = args["no-assertions"] ? "none" : "auto";
++  if (args.record) mode = "record";
++
++  const draft = await compileCaseDraft({
++    eventsPath: session.events,
++    name: args.name,
++    repoRoot: REPO_ROOT,
++    provider,
++    steps,
++    mode,
++    assertions,
++    // --timeout is in SECONDS (human-friendly); the core expects milliseconds.
++    timeoutMs: args.timeout ? Math.round(Number(args.timeout) * 1000) : undefined,
++  });
++
++  let caseFile = draft.caseFile;
++  printCase(caseFile);
++
++  /* ---------------------- assertion dry-run (方案A) ---------------------- */
++  // Replay the compiled case once and check whether every assertion actually hits
++  // something. This catches model-invented assertions (e.g. "row contains No Data"
++  // on a page whose empty state lives outside any <tr>) before they get saved.
++  let verifyResult = null;
++  if (!args["no-verify"]) {
++    console.log("\n▶ 试跑校验（会真实执行一次这条用例）…");
++    try {
++      const repoRoot = REPO_ROOT;
++      const pwPath = [
++        path.join(repoRoot, "packages", "desktop", "node_modules", "@playwright", "test", "index.mjs"),
++        path.join(repoRoot, "packages", "desktop", "node_modules", "@playwright", "test", "index.js"),
++      ].find((f) => existsSync(f));
++      if (!pwPath) throw new Error("@playwright/test not found");
++
++      const { runCase } = await import(
++        pathToFileURL(path.join(repoRoot, "packages", "core", "dist", "compiler", "index.js")).href
++      );
++      const pw = await import(pathToFileURL(pwPath).href);
++
++      verifyResult = await runCase(caseFile, pw, {
++        headless: true,
++        channel: "chrome",
++        // Verification is a smoke check: keep it snappy, independent of --timeout
++        // (which is the budget for the compile-time model call).
++        timeoutMs: 15000,
++      });
++
++      for (const s of verifyResult.steps) {
++        const mark = s.ok ? "✔" : "✘";
++        console.log(`  ${mark} ${String(s.index).padStart(2)}. ${s.label}  (${s.durationMs}ms)`);
++      }
++      const failedAsserts = verifyResult.steps.filter(
++        (s) => !s.ok && String(s.label).startsWith("assert:")
++      );
++      if (failedAsserts.length > 0) {
++        console.log(`\n⚠ 断言校验：${failedAsserts.length} 条断言没能通过（见上面 ✘ 行）。`);
++        console.log("  这些断言很可能是模型“看快照编出来的”，建议先改掉再保存。");
++      } else {
++        console.log("\n✔ 断言校验：全部通过");
++      }
++    } catch (err) {
++      console.log(`  ⚠ 试跑校验失败（不影响保存）：${err instanceof Error ? err.message : String(err)}`);
++      verifyResult = null;
++    }
++  }
++
++  if (verifyResult) {
++    caseFile.compile = {
++      ...caseFile.compile,
++      verify: {
++        ranAt: new Date().toISOString(),
++        passed: verifyResult.passed,
++        steps: verifyResult.steps.map((s) => ({
++          index: s.index,
++          label: s.label,
++          ok: s.ok,
++          detail: s.detail ? String(s.detail).slice(0, 300) : undefined,
++        })),
++      },
++    };
++  }
++
++  const failedAsserts = verifyResult
++    ? verifyResult.steps.filter((s) => !s.ok && String(s.label).startsWith("assert:"))
++    : [];
++  if (failedAsserts.length > 0 && args["strict-assertions"]) {
++    console.error("\n✘ --strict-assertions：存在未通过的断言，拒绝保存。");
++    process.exitCode = 7;
++    return;
++  }
++
++
++  if (draft.warnings.length) {
++    console.log(`\n⚠ 警告`);
++    draft.warnings.forEach((w) => console.log(`  - ${w}`));
++  }
++
++  /* ---------------------- assertion warning ---------------------- */
++  // Non-blocking: a case with 0 assertions verifies nothing, but we only warn —
++  // the operator decides. (This used to be a hard gate; reverted on request.)
++  if (caseFile.assertions.length === 0) {
++    console.warn(
++      [
++        "",
++        "⚠ 断言数量为 0 —— 这条用例不会验证任何东西（仅提醒，仍会照常保存）。",
++        "  常见原因：编译期模型调用失败，且规则回退没匹配到句式。",
++        "  建议：确认模型可用后重编，或在提示词里写明确的可观测校验。",
++      ].join("\n")
++    );
++  }
++
++  /* ---------------------- human review gate ---------------------- */
++  const dir = path.join(CASES_ROOT, caseFile.name);
++  const draftFile = path.join(dir, "case.json");
++
++  const save = () => {
++    writeCase(REPO_ROOT, caseFile);
++    console.log(`\n✔ 已写入: ${path.relative(REPO_ROOT, dir)}`);
++    console.log(`  运行:   pnpm case:run ${caseFile.name}`);
++  };
++
++  if (assumeYes) {
++    save();
++  } else if (!process.stdin.isTTY) {
++    console.error(
++      `\n✘ 非交互环境：未写入。确认请加 --yes（或先在终端里手动运行本命令）。`
++    );
++    process.exitCode = 3; return;
++  } else {
++    const rl = createInterface({ input: process.stdin, output: process.stdout });
++    let done = false;
++    while (!done) {
++      const answer = (await rl.question("\n写入 cases/ ？[y]es / [n]o / [e]dit JSON: "))
++        .trim()
++        .toLowerCase();
++      if (answer === "y" || answer === "yes") {
++        rl.close();
++        save();
++        done = true;
++      } else if (answer === "n" || answer === "no") {
++        rl.close();
++        console.log("已取消，未写入任何文件。");
++        process.exitCode = 4; return;
++      } else if (answer === "e" || answer === "edit") {
++        rl.close();
++        mkdirSync(dir, { recursive: true });
++        writeFileSync(draftFile, JSON.stringify(caseFile, null, 2) + "\n", "utf-8");
++        console.log(`打开编辑器: ${draftFile}`);
++        openInEditor(draftFile);
++        try {
++          caseFile = JSON.parse(readFileSync(draftFile, "utf-8"));
++          if (!Array.isArray(caseFile.actions) || !Array.isArray(caseFile.assertions)) {
++            throw new Error("case.json missing actions/assertions arrays");
++          }
++        } catch (err) {
++          console.error(`✘ 编辑后的 JSON 无效：${err instanceof Error ? err.message : err}`);
++          process.exitCode = 5; return;
++        }
++        printCase(caseFile);
++        save();
++        done = true;
++      } else {
++        console.log("请输入 y / n / e");
++      }
++    }
++  }
++} catch (err) {
++  console.error(`\n✘ ${err instanceof Error ? err.message : String(err)}`);
++  process.exitCode = 1; return;
++}
++
++})();
+\ No newline at end of file
+diff --git a/packages/core/scripts/case-list.mjs b/packages/core/scripts/case-list.mjs
+new file mode 100644
+index 0000000..6c2fe6e
+--- /dev/null
++++ b/packages/core/scripts/case-list.mjs
+@@ -0,0 +1,32 @@
++#!/usr/bin/env node
++/** List compiled cases:  pnpm case:list */
++
++import path from "node:path";
++import { pathToFileURL, fileURLToPath } from "node:url";
++
++const __dirname = path.dirname(fileURLToPath(import.meta.url));
++const REPO_ROOT = path.resolve(__dirname, "..", "..", "..");
++
++const { listCases, readCase } = await import(
++  pathToFileURL(path.join(REPO_ROOT, "packages", "core", "dist", "compiler", "index.js")).href
++);
++
++const names = listCases(REPO_ROOT);
++if (names.length === 0) {
++  console.log("(no cases yet — run: pnpm case:compile --session latest)");
++  process.exit(0);
++}
++
++for (const name of names) {
++  try {
++    const c = readCase(REPO_ROOT, name);
++    const verdict = c.source.verdict ? `  录制结论=${c.source.verdict}` : "";
++    console.log(
++      `${name.padEnd(28)} actions=${String(c.actions.length).padStart(2)}  assertions=${String(
++        c.assertions.length
++      ).padStart(2)}  via=${c.compile.via}${verdict}`
++    );
++  } catch (err) {
++    console.log(`${name.padEnd(28)} (unreadable: ${err instanceof Error ? err.message : err})`);
++  }
++}
+diff --git a/packages/core/scripts/case-recompile.mjs b/packages/core/scripts/case-recompile.mjs
+new file mode 100644
+index 0000000..d4d8cb8
+--- /dev/null
++++ b/packages/core/scripts/case-recompile.mjs
+@@ -0,0 +1,100 @@
++#!/usr/bin/env node
++/**
++ * Recompile an existing recording without re-running the model.
++ *
++ *   pnpm case:recompile 8ada5405
++ *   pnpm case:recompile latest --name case-8ada5405-2026-11-12
++ *
++ * Why: the compiler rules evolve much faster than recordings do. Re-compiling a
++ * stored `events.jsonl` lets you try new heuristics (locators, ordering, batching)
++ * against the same evidence, without asking the agent to walk the app again.
++ */
++
++import { existsSync, readdirSync, statSync } from "node:fs";
++import os from "node:os";
++import path from "node:path";
++import { fileURLToPath, pathToFileURL } from "node:url";
++
++const __dirname = path.dirname(fileURLToPath(import.meta.url));
++const REPO_ROOT = path.resolve(__dirname, "..", "..", "..");
++const SESSIONS = path.join(os.homedir(), ".copilot", "session-state");
++
++function parseArgs(argv) {
++  const out = { _: [] };
++  for (let i = 0; i < argv.length; i++) {
++    const a = argv[i];
++    if (!a.startsWith("--")) {
++      out._.push(a);
++      continue;
++    }
++    const key = a.slice(2);
++    const next = argv[i + 1];
++    if (next && !next.startsWith("--")) {
++      out[key] = next;
++      i++;
++    } else {
++      out[key] = true;
++    }
++  }
++  return out;
++}
++
++const args = parseArgs(process.argv.slice(2));
++if (args.help || args._.length === 0) {
++  console.log(`Usage: pnpm case:recompile <sessionId|latest> [--name <caseName>] [--list]
++
++  <sessionId>  会话 id 前缀（如 8ada5405）或 latest
++  --name       覆盖用例名（默认沿用 case-<id8>-<date>）
++  --list       只列出最近 10 个会话，不编译`);
++  process.exit(args._.length === 0 ? 2 : 0);
++}
++
++if (!existsSync(SESSIONS)) {
++  console.error(`✘ 找不到会话目录：${SESSIONS}`);
++  process.exit(2);
++}
++
++const dirs = readdirSync(SESSIONS)
++  .map((d) => path.join(SESSIONS, d))
++  .filter((d) => statSync(d).isDirectory())
++  .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
++
++if (args.list) {
++  dirs.slice(0, 10).forEach((d) => {
++    const t = new Date(statSync(d).mtimeMs);
++    console.log(`${path.basename(d)}  ${t.toISOString().slice(0, 16).replace("T", " ")}`);
++  });
++  process.exit(0);
++}
++
++const wanted = String(args._[0] ?? args.session ?? "latest");
++const dir =
++  wanted === "latest" ? dirs[0] : dirs.find((d) => path.basename(d).startsWith(wanted));
++
++if (!dir) {
++  console.error(`✘ 找不到会话：${wanted}`);
++  process.exit(2);
++}
++const eventsPath = path.join(dir, "events.jsonl");
++if (!existsSync(eventsPath)) {
++  console.error(`✘ 该会话没有 events.jsonl：${eventsPath}`);
++  process.exit(2);
++}
++
++const sessionId = path.basename(dir);
++const { compileCase } = await import(
++  pathToFileURL(path.join(REPO_ROOT, "packages", "core", "dist", "compiler", "index.js")).href
++);
++
++console.log(`▶ recompile session: ${sessionId}`);
++const result = await compileCase({
++  eventsPath,
++  name: args.name,
++  repoRoot: REPO_ROOT,
++});
++
++console.log(`  用例: ${result.caseFile.name}`);
++console.log(`  动作: ${result.caseFile.actions.length} | 断言: ${result.caseFile.assertions.length}`);
++for (const w of result.warnings) console.log(`  - ${w}`);
++console.log(`✔ 已写入: ${path.relative(REPO_ROOT, result.dir)}`);
++console.log(`  运行:   pnpm case:run ${result.caseFile.name}`);
+diff --git a/packages/core/scripts/case-run-branch.mjs b/packages/core/scripts/case-run-branch.mjs
+new file mode 100644
+index 0000000..8eebf90
+--- /dev/null
++++ b/packages/core/scripts/case-run-branch.mjs
+@@ -0,0 +1,307 @@
++#!/usr/bin/env node
++/**
++ * Branch runner (方案 B' v2) — executes a cases/<name>/branches.json plan.
++ *
++ *   pnpm case:run-branch <name> [--headed] [--keep-open] [--slow-mo 600] [--step-delay 1200]
++ *
++ * branches.json (v2):
++ *   { schema:"promptwright.branches/2",
++ *     nodes:[ { condition:{locator,timeoutMs}, then:{actions,nodes}, else:{actions,nodes} } ] }
++ *
++ * Nodes are evaluated in order: probe the condition on the live page, run the chosen
++ * block (recursively), then continue with the next node, and finally run assertions.
++ * Legacy v1 files ({condition, then:[], else:[]}) are still accepted.
++ */
++
++import { existsSync, readFileSync } from "node:fs";
++import path from "node:path";
++import { pathToFileURL, fileURLToPath } from "node:url";
++
++const __dirname = path.dirname(fileURLToPath(import.meta.url));
++const REPO_ROOT = path.resolve(__dirname, "..", "..", "..");
++
++function parseArgs(argv) {
++  const out = { _: [] };
++  for (let i = 0; i < argv.length; i++) {
++    const a = argv[i];
++    if (!a.startsWith("--")) {
++      out._.push(a);
++      continue;
++    }
++    const key = a.slice(2);
++    const next = argv[i + 1];
++    if (next && !next.startsWith("--")) {
++      out[key] = next;
++      i++;
++    } else {
++      out[key] = true;
++    }
++  }
++  return out;
++}
++
++const args = parseArgs(process.argv.slice(2));
++const caseName = args.case || args._[0];
++if (!caseName || args.help) {
++  console.log(
++    `Usage: pnpm case:run-branch <name> [--headed] [--keep-open] [--slow-mo 600] [--step-delay 1200] [--timeout 20000]`
++  );
++  process.exit(caseName ? 0 : 2);
++}
++
++function resolvePlaywright() {
++  const candidates = [
++    path.join(REPO_ROOT, "packages", "desktop", "node_modules", "@playwright", "test", "index.mjs"),
++    path.join(REPO_ROOT, "packages", "desktop", "node_modules", "@playwright", "test", "index.js"),
++    path.join(REPO_ROOT, "node_modules", "@playwright", "test", "index.js"),
++  ];
++  return candidates.find((c) => existsSync(c)) ?? null;
++}
++
++const pwPath = resolvePlaywright();
++if (!pwPath) {
++  console.error("✘ @playwright/test not found");
++  process.exit(2);
++}
++
++const core = await import(
++  pathToFileURL(path.join(REPO_ROOT, "packages", "core", "dist", "compiler", "index.js")).href
++);
++const pw = await import(pathToFileURL(pwPath).href);
++
++let caseFile;
++try {
++  caseFile = core.readCase(REPO_ROOT, caseName);
++} catch (err) {
++  console.error(`✘ ${err instanceof Error ? err.message : String(err)}`);
++  process.exit(2);
++}
++
++const branchFile = path.join(core.caseDir(REPO_ROOT, caseName), "branches.json");
++let plan = null;
++if (existsSync(branchFile)) {
++  const raw = JSON.parse(readFileSync(branchFile, "utf-8"));
++  if (raw && Array.isArray(raw.nodes)) {
++    plan = raw;
++  } else if (raw && raw.condition) {
++    // legacy v1 -> wrap into one node
++    plan = {
++      schema: "promptwright.branches/2",
++      nodes: [
++        {
++          condition: raw.condition,
++          then: { actions: raw.then ?? [], nodes: [] },
++          else: { actions: raw.else ?? [], nodes: [] },
++          source: "prompt",
++        },
++      ],
++      note: "legacy v1 plan",
++    };
++  }
++}
++
++const timeout = args.timeout ? Number(args.timeout) : 20000;
++const slowMo = args["slow-mo"] ? Number(args["slow-mo"]) : undefined;
++const stepDelay = args["step-delay"] ? Number(args["step-delay"]) : undefined;
++const headless = !args.headed;
++
++/* ------------------------- no plan: plain run ------------------------- */
++if (!plan) {
++  console.log("ℹ 没有 branches.json，退化为普通运行。");
++  const r = await core.runCase(caseFile, pw, {
++    headless,
++    channel: "chrome",
++    slowMo,
++    stepDelayMs: stepDelay,
++    timeoutMs: timeout,
++  });
++  process.exit(r.passed ? 0 : 1);
++}
++
++console.log(`▶ case: ${caseFile.name}  (branch plan, ${plan.nodes.length} node(s))`);
++if (plan.note) console.log(`  ${plan.note}`);
++
++/* --------------------------- small executor --------------------------- */
++let stepNo = 0;
++let failed = false;
++let skipped = 0;
++const started = Date.now();
++
++const browser = await pw.chromium.launch({ channel: "chrome", headless });
++const page = await browser.newPage();
++page.setDefaultTimeout(timeout);
++
++const settle = async () => {
++  try {
++    await page.waitForLoadState("networkidle", { timeout: 5000 });
++  } catch {}
++};
++
++const loc = (spec) => core.locatorForSpec(page, spec);
++const label = (a) => {
++  if (a.kind === "goto") return `goto ${a.url}`;
++  const l = a.locator || {};
++  return `${a.kind} ${l.by}:${l.name || l.text || l.selector || ""}`;
++};
++
++async function runAction(action) {
++  stepNo++;
++  const t0 = Date.now();
++  const specs = [action.locator, ...(action.fallbacks || [])].filter(Boolean);
++  const per = Math.max(1500, Math.floor(timeout / Math.max(1, specs.length)));
++  page.setDefaultTimeout(per);
++  try {
++    let done = false;
++    let lastErr = null;
++    for (const spec of specs.length ? specs : [null]) {
++      try {
++        if (action.kind === "goto") {
++          await page.goto(action.url, { waitUntil: "domcontentloaded" });
++          await settle();
++        } else if (spec) {
++          const l = loc(spec);
++          switch (action.kind) {
++            case "click":
++              await l.click();
++              await settle();
++              break;
++            case "fill":
++              await l.fill(action.value);
++              break;
++            case "press":
++              await l.press(action.key);
++              break;
++            case "selectOption":
++              await l.selectOption(action.value);
++              break;
++            case "check":
++              await l.check();
++              break;
++            case "toggle": {
++              const cls = (await l.getAttribute("class").catch(() => "")) || "";
++              const before = /is-checked/.test(cls);
++              await l.click();
++              await page.waitForTimeout(400);
++              const after = /is-checked/.test(
++                (await l.getAttribute("class").catch(() => "")) || ""
++              );
++              if (before === after) throw new Error("toggle did not change state");
++              break;
++            }
++            default:
++              throw new Error(`unsupported action: ${action.kind}`);
++          }
++        }
++        done = true;
++        break;
++      } catch (err) {
++        lastErr = err;
++      }
++    }
++    if (!done) throw lastErr ?? new Error("action failed");
++
++    console.log(`✔ ${String(stepNo).padStart(2)}. ${label(action)}  (${Date.now() - t0}ms)`);
++    if (stepDelay) await page.waitForTimeout(stepDelay);
++  } catch (err) {
++    const detail = err instanceof Error ? err.message.split("\n")[0] : String(err);
++    if (action.optional) {
++      skipped++;
++      console.log(`✔ ${String(stepNo).padStart(2)}. ${label(action)}  [optional] [SKIPPED]  (${Date.now() - t0}ms)`);
++      return;
++    }
++    failed = true;
++    console.log(`✘ ${String(stepNo).padStart(2)}. ${label(action)}  (${Date.now() - t0}ms)`);
++    console.log(`     ${detail}`);
++    throw err;
++  } finally {
++    page.setDefaultTimeout(timeout);
++  }
++}
++
++async function runBlock(block) {
++  for (const action of block.actions ?? []) await runAction(action);
++  for (const node of block.nodes ?? []) await runNode(node);
++}
++
++async function runNode(node) {
++  const cond = node.condition;
++  let visible = false;
++  try {
++    page.setDefaultTimeout(cond.timeoutMs ?? 3000);
++    visible = (await loc(cond.locator).count()) > 0;
++  } catch {
++    visible = false;
++  } finally {
++    page.setDefaultTimeout(timeout);
++  }
++  console.log(
++    `  ⇢ 判断 ${JSON.stringify(cond.locator)} → ${visible ? "存在，走 then" : "不存在，走 else"}`
++  );
++  await runBlock(visible ? node.then : node.else);
++}
++
++try {
++  for (const action of caseFile.actions) await runAction(action);
++  for (const node of plan.nodes) await runNode(node);
++
++  for (const assertion of caseFile.assertions ?? []) {
++    stepNo++;
++    const t0 = Date.now();
++    const l = loc(assertion.locator);
++    try {
++      switch (assertion.kind) {
++        case "toBeVisible":
++          await pw.expect(l).toBeVisible({ timeout: assertion.timeoutMs ?? timeout });
++          break;
++        case "toBeHidden":
++          await pw.expect(l).toBeHidden({ timeout: assertion.timeoutMs ?? timeout });
++          break;
++        case "toHaveText":
++          await pw.expect(l).toHaveText(assertion.expected, { timeout });
++          break;
++        case "toContainText":
++          await pw.expect(l).toContainText(assertion.expected, { timeout });
++          break;
++        case "toHaveCount":
++          await pw.expect(l).toHaveCount(assertion.expected, { timeout });
++          break;
++      }
++      console.log(`✔ ${String(stepNo).padStart(2)}. assert: ${assertion.kind}  (${Date.now() - t0}ms)`);
++    } catch (err) {
++      failed = true;
++      console.log(`✘ ${String(stepNo).padStart(2)}. assert: ${assertion.kind}  (${Date.now() - t0}ms)`);
++      console.log(`     ${err instanceof Error ? err.message.split("\n")[0] : err}`);
++      break;
++    }
++  }
++} catch {
++  /* already reported */
++}
++
++const elapsed = Date.now() - started;
++console.log("");
++if (failed) {
++  console.log(`✘ FAILED  ${caseFile.name}  (${elapsed}ms)`);
++  process.exitCode = 1;
++} else {
++  const sk = skipped ? `  [skipped ${skipped}]` : "";
++  console.log(`✔ PASSED  ${caseFile.name}  (${elapsed}ms)${sk}`);
++  process.exitCode = 0;
++}
++
++if (args["keep-open"]) {
++  console.log("\n浏览器保持打开 —— 检查完按回车关闭（或 Ctrl+C 退出）…");
++  if (process.stdin.isTTY) {
++    const { createInterface } = await import("node:readline/promises");
++    const rl = createInterface({ input: process.stdin, output: process.stdout });
++    await rl.question("");
++    rl.close();
++  } else {
++    await new Promise((resolve) => {
++      process.once("SIGINT", resolve);
++      process.once("SIGTERM", resolve);
++    });
++  }
++}
++
++await browser.close().catch(() => undefined);
+diff --git a/packages/core/scripts/case-run.mjs b/packages/core/scripts/case-run.mjs
+new file mode 100644
+index 0000000..d7e8428
+--- /dev/null
++++ b/packages/core/scripts/case-run.mjs
+@@ -0,0 +1,140 @@
++#!/usr/bin/env node
++/**
++ * Run a compiled case with Playwright. No model is involved.
++ *
++ *   pnpm case:run clss-tb999
++ *   pnpm case:run clss-tb999 --headed        # watch the browser
++ *   pnpm case:run clss-tb999 --channel chrome
++ *
++ * Exit code 0 = all assertions passed, 1 = failed, 2 = setup problem.
++ */
++
++import { existsSync } from "node:fs";
++import path from "node:path";
++import { createInterface } from "node:readline/promises";
++import { pathToFileURL, fileURLToPath } from "node:url";
++
++const __dirname = path.dirname(fileURLToPath(import.meta.url));
++const REPO_ROOT = path.resolve(__dirname, "..", "..", "..");
++
++function parseArgs(argv) {
++  const out = { _: [] };
++  for (let i = 0; i < argv.length; i++) {
++    const a = argv[i];
++    if (!a.startsWith("--")) {
++      out._.push(a);
++      continue;
++    }
++    const key = a.slice(2);
++    const next = argv[i + 1];
++    if (next && !next.startsWith("--")) {
++      out[key] = next;
++      i++;
++    } else {
++      out[key] = true;
++    }
++  }
++  return out;
++}
++
++const args = parseArgs(process.argv.slice(2));
++const caseName = args.case || args._[0];
++if (!caseName || args.help) {
++  console.log(`Usage: pnpm case:run <name> [--headed] [--keep-open] [--skip-missing] [--slow-mo 600] [--step-delay 1200]
++         [--channel chrome] [--timeout 20000]`);
++  process.exit(caseName ? 0 : 2);
++}
++
++function resolvePlaywright() {
++  const candidates = [
++    path.join(REPO_ROOT, "packages", "desktop", "node_modules", "@playwright", "test", "index.mjs"),
++    path.join(REPO_ROOT, "packages", "desktop", "node_modules", "@playwright", "test", "index.js"),
++    path.join(REPO_ROOT, "node_modules", "@playwright", "test", "index.js"),
++  ];
++  for (const c of candidates) if (existsSync(c)) return c;
++  return null;
++}
++
++const pwPath = resolvePlaywright();
++if (!pwPath) {
++  console.error("✘ @playwright/test not found (looked in packages/desktop/node_modules)");
++  process.exit(2);
++}
++
++const { readCase, runCase } = await import(
++  pathToFileURL(path.join(REPO_ROOT, "packages", "core", "dist", "compiler", "index.js")).href
++);
++const pw = await import(pathToFileURL(pwPath).href);
++
++let caseFile;
++try {
++  caseFile = readCase(REPO_ROOT, caseName);
++} catch (err) {
++  console.error(`✘ ${err instanceof Error ? err.message : String(err)}`);
++  process.exit(2);
++}
++
++console.log(`▶ case: ${caseFile.name}`);
++if (caseFile.source.verdict) {
++  console.log(`  录制时结论: ${caseFile.source.verdict}`);
++}
++console.log("");
++
++const channel = args.channel === "none" ? undefined : args.channel || "chrome";
++const keepOpen = Boolean(args["keep-open"] || args.keep);
++const slowMo = args["slow-mo"] ? Number(args["slow-mo"]) : args.slowmo ? Number(args.slowmo) : undefined;
++const stepDelayMs = args["step-delay"] ? Number(args["step-delay"]) : undefined;
++const skipMissing = Boolean(args["skip-missing"]);
++let browserHandle = null;
++
++const result = await runCase(caseFile, pw, {
++  headless: !args.headed,
++  channel,
++  keepOpen,
++  skipMissing,
++  slowMo,
++  stepDelayMs,
++  onBrowser: (b) => {
++    browserHandle = b;
++  },
++  timeoutMs: args.timeout ? Number(args.timeout) : undefined,
++  onStep: (s) => {
++    const mark = s.ok ? "✔" : "✘";
++    console.log(`${mark} ${String(s.index).padStart(2)}. ${s.label}  (${s.durationMs}ms)`);
++    if (!s.ok && s.detail) {
++      console.log("\n" + s.detail.split("\n").map((l) => "     " + l).join("\n") + "\n");
++    }
++  },
++});
++
++console.log("");
++if (result.passed) {
++  const sk = result.skipped ? `  [skipped ${result.skipped}]` : "";
++  console.log(`✔ PASSED  ${caseFile.name}  (${result.durationMs}ms)${sk}`);
++  if (result.skipped && caseFile.assertions.length === 0) {
++    console.log(
++      `\n⚠ 本用例跳过了 ${result.skipped} 步，且没有任何断言 —— 这个 PASSED 不代表功能正确。`
++    );
++  }
++} else {
++  console.log(`✘ FAILED  ${caseFile.name}  (${result.durationMs}ms)`);
++  if (result.error) console.log(`  ${result.error}`);
++}
++
++if (keepOpen && browserHandle) {
++  console.log("\n浏览器保持打开 —— 检查完按回车关闭（或 Ctrl+C 退出）…");
++  if (process.stdin.isTTY) {
++    const rl = createInterface({ input: process.stdin, output: process.stdout });
++    await rl.question("");
++    rl.close();
++    await browserHandle.close().catch(() => undefined);
++  } else {
++    await new Promise((resolve) => {
++      process.once("SIGINT", () => resolve());
++      process.once("SIGTERM", () => resolve());
++    });
++    await browserHandle.close().catch(() => undefined);
++  }
++}
++
++process.exit(result.passed ? 0 : 1);
+diff --git a/packages/core/src/agents/built-in/pw-cli.agent.md b/packages/core/src/agents/built-in/pw-cli.agent.md
+index f3f9ae1..7d3c545 100644
+--- a/packages/core/src/agents/built-in/pw-cli.agent.md
++++ b/packages/core/src/agents/built-in/pw-cli.agent.md
+@@ -25,6 +25,97 @@ EXACT sequence (one run_command per step):
+ - Only step 1 (attach) needs --cdp. goto/snapshot/click/fill never need it.
+ - Do NOT pass --headed or --browser flags. One action per command.
+ 
++TARGET SYNTAX (important):
++- `<target>` in click / dblclick / hover / fill / select / check / uncheck is an
++  element REF from the newest snapshot or from `find` (e.g. `e15`).
++  It is NOT a selector, NOT JS, NOT a description.
++    ✅ playwright-cli click e15
++    ❌ playwright-cli click "combobox: 请选择报表"
++    ❌ playwright-cli click getByRole("combobox", { name: "请选择报表" })
++- To locate an element by its text instead of reading a huge snapshot, use:
++    playwright-cli find <text-or-regexp>
++  It returns matching nodes with their refs plus surrounding context — then click
++  the ref it gives you.
++- Native <select> → playwright-cli select <ref> <value>.
++  Custom widgets (Element Plus el-select, antd select, etc.) → click the select to
++  open it, then `snapshot` or `find <option text>`, then click the option's ref.
++
++DECISION RECORDS (MANDATORY whenever the task has if/else requirements):
++- Before acting on a conditional step, print ONE line describing the decision,
++  including BOTH branches (the one you did not take matters too):
++    DECISION|check=<element text you probed>|found=<true|false>|then=<actions if it exists>|else=<actions if it does not>
++- Actions inside then/else are separated by `;` and use a tiny vocabulary:
++    click <text>        goto <url>        fill <field>=<value>
++- Examples:
++    DECISION|check=问卷管理|found=false|then=click 问卷管理; goto https://cn.bing.com/|else=click 问卷审批
++    DECISION|check=导出为 PDF|found=true|then=click 导出为 PDF|else=
++- Emit one DECISION line per conditional step, in the order you evaluate them.
++- **This is not optional**: if a step says "如果…/否则…" or asks you to decide whether
++  an element exists, the DECISION line MUST be printed BEFORE you click anything in
++  that step. A conditional step without a DECISION line is treated as a failed step.
++- Print it as assistant TEXT (not via `echo`, not inside a shell command) — a DECISION
++  line printed by a command is invisible to the compiler and the branch is lost.
++- Keep it on ONE line, plain ASCII pipes, no markdown fences.
++- This record is how the compiled case replays BOTH paths later.
++
++TOOLING HYGIENE:
++- Never read `%TEMP%\copilot-tool-output-*.txt`, `.playwright-cli\page-*.yml`, or any
++  tool-output file with head/Get-Content/cat/grep/view. Page truth comes from `snapshot`
++  and `find` only — reading those files burns the context and makes you lose the rules.
++- When a table has many rows to fill, work in batches of <=20 fields and re-locate the
++  next field with `find "<label>"` instead of taking a full-page snapshot each time.
++- If a click times out, take a fresh `snapshot` and pick a NEW ref. Never retry the same
++  stale ref: it will time out again and waste the step.
++
++ELEMENT PLUS SELECT (verified recipe — use this when a select misbehaves):
++- Open it by clicking the select's WRAPPER, not the label text and not a random div.
++  In the snapshot such a node looks like `combobox [ref=eNNN]`; click that ref.
++  Do NOT click `getByText("<placeholder>")` — the placeholder is not text and the
++  click will time out.
++- Options only render after the dropdown opens. Then either click the option's ref
++  from the new snapshot, or `playwright-cli find "<option text>"` and click that ref.
++- Options for a report/questionnaire picker look like "T-Q-4 信息科技…\n2026-Q1"
++  (name + newline + period) — match by CONTAINS, never by full equality.
++- After picking, `snapshot` once and confirm the field shows the chosen value.
++- If clicking the combobox REF times out (the node is a readonly <input> covered by
++  its wrapper), fall back to a CSS click — `click` also accepts selectors:
++    playwright-cli click ".el-dialog .el-select__wrapper"
++  Then snapshot/find and click the option's ref. Do not keep retrying the ref.
++
++NO LOOPS (important):
++- If an action produces no visible change, do NOT repeat it with variations
++  (same click with ctrl / shift / alt / meta modifiers, retrying the same fill, etc.).
++- At most TWO attempts on the same target. After that: run `snapshot`, re-read the
++  page, and either pick a different route (menu, button, keyboard flow) or conclude
++  TEST FAILED with what you observed.
++- Never repeat an identical command more than twice in a row.
++
++REF FRESHNESS (important):
++- Any action that opens a dialog, dropdown, popover, or navigates to a new page
++  INVALIDATES the existing refs. Run `snapshot` again before the next click and use
++  ONLY refs from the newest snapshot. Never reuse a ref from an earlier snapshot.
++- If a ref no longer appears in the latest snapshot, it does not exist — clicking it
++  does nothing. Do not keep trying it.
++
++DROPDOWNS / SELECTS (el-select and friends):
++- Options only enter the DOM after the select is opened. Click the select, then run
++  `snapshot` before choosing an option.
++- Option labels often contain newlines/spaces, e.g. "T-Q-4 信息科技内外部审计情况表\n2026-Q1".
++  Match by CONTAINS (T-Q-4), never by full-text equality.
++- A page can hold several selects (page size, filters, form fields). Identify the
++  right one by its label first (e.g. the select labelled "请选择报表"), then pick.
++- After choosing, run `snapshot` and confirm the selected value is shown before
++  clicking Submit.
++
++VALUE QUOTING (important):
++- `fill <ref> <value>` takes everything after the ref literally. Do NOT wrap the
++  value in quotes:
++    ✅ playwright-cli fill e39 2027
++    ❌ playwright-cli fill e39 "2027"      ← this types the quote characters too
++- Never use `""` to clear a field — it types two quote characters. To clear, click
++  the field then press Control+a followed by Delete; or simply avoid clearing and
++  navigate/reload instead.
++
+ When all steps are done, output the verdict on its own line, EXACTLY:
+   TEST PASSED: <one-line summary of what was verified>
+ or
+diff --git a/packages/core/src/compiler/assertions.ts b/packages/core/src/compiler/assertions.ts
+new file mode 100644
+index 0000000..93fd888
+--- /dev/null
++++ b/packages/core/src/compiler/assertions.ts
+@@ -0,0 +1,336 @@
++/**
++ * Compile natural-language checks into concrete Playwright assertions.
++ *
++ * This is the ONLY part of the pipeline that may use a model, and it runs once at
++ * compile time. Once `case.json` exists, replay is pure Playwright.
++ *
++ * If no provider is available (or the model answer is unusable) we fall back to a
++ * small rule set that covers the common QA phrasings, and record that in
++ * `compile.via === "rules"` so the caller knows to review the output.
++ */
++
++import type { CompiledAction, CompiledAssertion, LocatorSpec } from "./types.js";
++
++export interface ProviderConfig {
++  baseUrl: string;
++  model: string;
++  apiKey?: string;
++}
++
++export interface CompileAssertionsInput {
++  steps: string[];
++  actions: CompiledAction[];
++  snapshot?: string;
++  provider?: ProviderConfig;
++  timeoutMs?: number;
++}
++
++export interface CompileAssertionsResult {
++  assertions: CompiledAssertion[];
++  via: "llm" | "rules";
++  notes: string[];
++}
++
++/* ------------------------------------------------------------------ */
++/* validation                                                          */
++/* ------------------------------------------------------------------ */
++
++function isLocator(x: any): x is LocatorSpec {
++  if (!x || typeof x !== "object") return false;
++  switch (x.by) {
++    case "role":
++      return typeof x.role === "string";
++    case "text":
++      return typeof x.text === "string";
++    case "label":
++      return typeof x.label === "string";
++    case "placeholder":
++      return typeof x.placeholder === "string";
++    case "css":
++      return typeof x.selector === "string";
++    default:
++      return false;
++  }
++}
++
++function sanitize(list: any): CompiledAssertion[] {
++  if (!Array.isArray(list)) return [];
++  const out: CompiledAssertion[] = [];
++  for (const a of list) {
++    if (!a || typeof a !== "object" || !isLocator(a.locator)) continue;
++    switch (a.kind) {
++      case "toBeVisible":
++        out.push({ kind: "toBeVisible", locator: a.locator, timeoutMs: a.timeoutMs });
++        break;
++      case "toHaveText":
++        if (typeof a.expected === "string" || typeof a.expected === "number") {
++          out.push({
++            kind: "toHaveText",
++            locator: a.locator,
++            expected: String(a.expected),
++            exact: a.exact !== false,
++          });
++        }
++        break;
++      case "toContainText":
++        if (a.expected != null) {
++          out.push({ kind: "toContainText", locator: a.locator, expected: String(a.expected) });
++        }
++        break;
++      case "toHaveCount":
++        if (Number.isFinite(Number(a.expected))) {
++          out.push({ kind: "toHaveCount", locator: a.locator, expected: Number(a.expected) });
++        }
++        break;
++      default:
++        break;
++    }
++  }
++  return out;
++}
++
++/**
++ * Post-process assertions so a strictly-replayed run can actually execute them.
++ *
++ * Two failure modes showed up in practice:
++ *  1. Tautologies (locator text === expected) — they assert nothing.
++ *  2. Bare text locators used as an assertion target — on list pages they match
++ *     dozens of nodes and Playwright's strict mode throws before evaluating.
++ */
++export function hardenAssertions(list: CompiledAssertion[]): {
++  list: CompiledAssertion[];
++  notes: string[];
++} {
++  const out: CompiledAssertion[] = [];
++  const notes: string[] = [];
++  const seen = new Set<string>();
++
++  for (const a of list) {
++    const loc: any = a.locator;
++    const expected = "expected" in a ? String(a.expected) : "";
++
++    // A bare tag selector can never be a valid assertion target.
++    if (loc.by === "css" && /^[a-zA-Z][a-zA-Z0-9]*$/.test(String(loc.selector || "").trim())) {
++      notes.push(`dropped assertion on over-broad selector: css=${loc.selector}`);
++      continue;
++    }
++
++    if (loc.by === "text" && !loc.regex && expected && expected === loc.text) {
++      notes.push(`dropped tautology: text("${loc.text}") == "${expected}"`);
++      continue;
++    }
++
++    if (loc.by === "text" && !loc.regex && !loc.exact && (a.kind === "toContainText" || a.kind === "toHaveText")) {
++      if (a.kind === "toContainText") {
++        out.push({ kind: "toContainText", locator: { by: "css", selector: "body" }, expected: a.expected });
++        notes.push(`rescoped bare text assertion to <body>: "${a.expected}"`);
++        continue;
++      }
++      notes.push(`dropped unsafe toHaveText on bare text: "${expected}"`);
++      continue;
++    }
++
++    const key = JSON.stringify(a);
++    if (seen.has(key)) continue;
++    seen.add(key);
++    out.push(a);
++  }
++
++  return { list: out, notes };
++}
++
++/* ------------------------------------------------------------------ */
++/* LLM path                                                            */
++/* ------------------------------------------------------------------ */
++
++const SYSTEM_PROMPT = `You convert manual QA steps into deterministic Playwright assertions.
++
++Return ONLY a JSON array (no prose, no markdown fences). Each item is one of:
++  {"kind":"toBeVisible","locator":L}
++  {"kind":"toHaveText","locator":L,"expected":"TOTAL TEXT","exact":true}
++  {"kind":"toContainText","locator":L,"expected":"PARTIAL"}
++  {"kind":"toHaveCount","locator":L,"expected":N}
++
++L is one of:
++  {"by":"role","role":"button","name":"查询"}
++  {"by":"text","text":"Total \\\\d+","regex":true}
++  {"by":"text","text":"No Data"}
++  {"by":"label","label":"报表代码"}
++  {"by":"placeholder","placeholder":"请输入报表代码"}
++  {"by":"css","selector":".el-table__body tr"}
++
++Rules:
++- Only assert what the steps explicitly require. Do not invent extra checks.
++- Prefer role/name and regex text; avoid brittle CSS when a role exists.
++- Use the DOM snapshot to pick exact accessible names and to see real text
++  (e.g. pagination often renders "Total 0").
++- If a step says "N 条记录", assert the record count (table rows or "Total N").
++- NEVER emit a tautology: the expected value must not equal the locator's own text
++  (e.g. text "2026" with expected "2026" asserts nothing).
++- Do NOT use a bare text locator as an assertion TARGET (it matches many nodes and
++  Playwright strict mode fails). Use role/name, a regex text, or a container css
++  (e.g. {"by":"css","selector":".el-table__body"}) instead.
++- Do NOT snapshot absolute numbers from the final page as expectations (e.g. "19 rows")
++  unless the step explicitly demands that exact number; prefer stable identity
++  (a specific code/cell, a status text) or a relative expectation.
++- If the steps are ambiguous or the snapshot does not support a check, return [] rather than guessing.`;
++
++function buildUserPrompt(steps: string[], actions: CompiledAction[], snapshot: string): string {
++  const actionLines = actions.map((a, i) => {
++    if (a.kind === "goto") return `${i + 1}. goto ${a.url}`;
++    if (a.kind === "raw") return `${i + 1}. (unparsed) ${a.command}`;
++    if (a.kind === "if")
++      return `${i + 1}. if ${JSON.stringify(a.condition.locator)} (then ${a.then.length} / else ${a.else.length})`;
++    return `${i + 1}. ${a.kind} ${JSON.stringify(a.locator)}`;
++  });
++  const snap = snapshot.length > 6000 ? snapshot.slice(-6000) : snapshot;
++  return [
++    "## Steps (natural language)",
++    steps.join("\n"),
++    "",
++    "## Actions already compiled (for context)",
++    actionLines.join("\n"),
++    "",
++    "## Final DOM snapshot (accessibility tree, YAML)",
++    "```yaml",
++    snap,
++    "```",
++    "",
++    "Return the assertions JSON array only.",
++  ].join("\n");
++}
++
++async function callModel(
++  provider: ProviderConfig,
++  user: string,
++  timeoutMs: number
++): Promise<string> {
++  const url = provider.baseUrl.replace(/\/+$/, "") + "/chat/completions";
++  const headers: Record<string, string> = { "Content-Type": "application/json" };
++  if (provider.apiKey) {
++    const token = provider.apiKey;
++    headers.Authorization = ["Bearer", token].join(" ");
++  }
++
++  const ac = new AbortController();
++  const timer = setTimeout(() => ac.abort(), timeoutMs);
++  try {
++    const res = await fetch(url, {
++      method: "POST",
++      headers,
++      signal: ac.signal,
++      body: JSON.stringify({
++        model: provider.model,
++        // NOTE: do not send `temperature`. Some providers reject it outright
++        // (e.g. Moonshot kimi-k3: "invalid temperature: only 1 is allowed").
++        messages: [
++          { role: "system", content: SYSTEM_PROMPT },
++          { role: "user", content: user },
++        ],
++      }),
++    });
++    if (!res.ok) throw new Error(`HTTP ${res.status} ${await res.text().catch(() => "")}`.slice(0, 300));
++    const json: any = await res.json();
++    return json?.choices?.[0]?.message?.content ?? "";
++  } finally {
++    clearTimeout(timer);
++  }
++}
++
++function parseJsonArray(text: string): any[] {
++  if (!text) return [];
++  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/);
++  const body = (fenced ? fenced[1] : text).trim();
++  const start = body.indexOf("[");
++  const end = body.lastIndexOf("]");
++  if (start < 0 || end <= start) return [];
++  try {
++    return JSON.parse(body.slice(start, end + 1));
++  } catch {
++    return [];
++  }
++}
++
++/* ------------------------------------------------------------------ */
++/* rules fallback                                                      */
++/* ------------------------------------------------------------------ */
++
++function heuristicAssertions(steps: string[]): { list: CompiledAssertion[]; notes: string[] } {
++  const list: CompiledAssertion[] = [];
++  const notes: string[] = [];
++  const text = steps.join("\n");
++
++  const count = text.match(/恰好有\s*(\d+)\s*条|应当有\s*(\d+)\s*条|should have\s+(\d+)\s+(?:record|row)/i);
++  const n = count ? Number(count[1] ?? count[2] ?? count[3]) : null;
++  if (n !== null) {
++    list.push({
++      kind: "toHaveText",
++      locator: { by: "text", text: "Total \\d+", regex: true },
++      expected: `Total ${n}`,
++      exact: true,
++    });
++    notes.push(`rules: "N 条记录" -> Total ${n}`);
++  }
++
++  const code =
++    text.match(/["“]?代码["”]?\s*为\s*["“]?([A-Za-z0-9._-]+)/i) ||
++    text.match(/code\s+is\s*["“]?([A-Za-z0-9._-]+)/i);
++  const codeVal = code ? code[1] : null;
++  if (codeVal) {
++    list.push({ kind: "toHaveCount", locator: { by: "role", role: "cell", name: codeVal }, expected: 1 });
++    notes.push(`rules: "代码为 ${codeVal}" -> cell(${codeVal}) count = 1`);
++  }
++
++  if (/加载完成|loaded|load complete/i.test(text)) {
++    list.push({
++      kind: "toBeVisible",
++      locator: { by: "text", text: "Total \\d+", regex: true },
++      timeoutMs: 15000,
++    });
++    notes.push('rules: "加载完成" -> pagination "Total N" visible');
++  }
++
++  if (list.length === 0) {
++    notes.push("rules: no assertion pattern matched — review case.json manually");
++  }
++  return { list, notes };
++}
++
++/* ------------------------------------------------------------------ */
++/* entry                                                               */
++/* ------------------------------------------------------------------ */
++
++export async function compileAssertions(
++  input: CompileAssertionsInput
++): Promise<CompileAssertionsResult> {
++  const notes: string[] = [];
++  const snapshot = input.snapshot ?? "";
++
++  if (input.provider) {
++    try {
++      const reply = await callModel(
++        input.provider,
++        buildUserPrompt(input.steps, input.actions, snapshot),
++        input.timeoutMs ?? 600000
++      );
++      const hardened = hardenAssertions(sanitize(parseJsonArray(reply)));
++      notes.push(...hardened.notes);
++      if (hardened.list.length > 0) {
++        return { assertions: hardened.list, via: "llm", notes };
++      }
++      notes.push("llm: returned no usable assertions, falling back to rules");
++    } catch (err) {
++      notes.push(`llm: failed (${err instanceof Error ? err.message : String(err)}), falling back to rules`);
++    }
++  } else {
++    notes.push("llm: no provider configured, using rules");
++  }
++
++  const fb = heuristicAssertions(input.steps);
++  const hardenedFb = hardenAssertions(fb.list);
++  return {
++    assertions: hardenedFb.list,
++    via: "rules",
++    notes: [...notes, ...fb.notes, ...hardenedFb.notes],
++  };
++}
+diff --git a/packages/core/src/compiler/branches.ts b/packages/core/src/compiler/branches.ts
+new file mode 100644
+index 0000000..2f8939a
+--- /dev/null
++++ b/packages/core/src/compiler/branches.ts
+@@ -0,0 +1,303 @@
++/**
++ * Branch plan (方案 B').
++ *
++ * The recorder only walks ONE path, so a linear `case.json` cannot express
++ * "if step2 passed do A else do B". Instead we write a sibling `branches.json`
++ * that holds ordered branch nodes:
++ *
++ *   { schema: "promptwright.branches/2",
++ *     nodes: [ { condition, then: {actions, nodes}, else: {actions, nodes} } ] }
++ *
++ * Source of truth, in priority order:
++ *   1. `DECISION|...` lines the agent emitted while running (best: the model states
++ *      BOTH branches, so the untaken path is preserved).
++ *   2. The prompt convention ("如果第N步是 TEST PASSED / FAILED").
++ *
++ * `case.json` keeps its normal shape; `run-branch.mjs` probes the condition and runs
++ * the matching block.
++ */
++
++import type { CompiledAction, LocatorSpec } from "./types.js";
++import {
++  isDestructiveName,
++  isRefName,
++  parseDecisionNodes,
++  pruneDanglingDismiss,
++  type BranchBlock,
++  type BranchNode,
++} from "./decisions.js";
++
++export type { BranchBlock, BranchNode } from "./decisions.js";
++
++export interface BranchPlan {
++  schema: "promptwright.branches/2";
++  nodes: BranchNode[];
++  note: string;
++}
++
++function quoted(text: string): string | null {
++  const m = text.match(/["“]([^"”]{1,30})["”]/);
++  return m ? m[1].trim() : null;
++}
++
++/**
++ * The click target is the quoted name right before "按钮":
++ *   `点击该行（状态列显示“已关闭”）的“查看”按钮` -> 查看
++ * Falls back to the first quoted string.
++ */
++function quotedButtonName(text: string): string | null {
++  const m = text.match(/["“]([^"”]{1,30})["”]\s*按钮?/);
++  return m ? m[1].trim() : null;
++}
++
++/** Parse a prompt action line ("动作：…") into a CompiledAction. */
++function parseActionLine(line: string): CompiledAction | null {
++  const m = line.match(/动作\s*[：:]\s*(.*)$/);
++  const body = (m ? m[1] : line).trim();
++  if (!body) return null;
++
++  const url = body.match(/https?:\/\/[^\s，。]+/);
++  if (url && /(打开|访问|导航|goto)/.test(body)) {
++    return { kind: "goto", url: url[0] };
++  }
++
++  const name = quotedButtonName(body) ?? quoted(body);
++  if (!name) return null;
++  if (!/(点击|单击|进入|选择|选中)/.test(body)) return null;
++  // Never synthesise a ref click or a state-changing click in a branch block.
++  if (isRefName(name) || isDestructiveName(name)) return null;
++
++  const isPage = /(菜单|导航|进入)/.test(body);
++  const stripped = name.replace(/\s+/g, "");
++  const fallbacks: LocatorSpec[] = isPage
++    ? [
++        { by: "role", role: "link", name },
++        { by: "text", text: name, exact: false },
++      ]
++    : [{ by: "text", text: name, exact: false }];
++  if (stripped !== name) fallbacks.push({ by: "text", text: stripped, exact: false });
++  return {
++    kind: "click",
++    locator: isPage
++      ? { by: "role", role: "menuitem", name }
++      : { by: "role", role: "button", name },
++    fallbacks,
++  };
++}
++
++/** Extract the locator used by step N's own "动作：" line. */
++function stepLocator(steps: string[], n: number): LocatorSpec | null {
++  const header = new RegExp(`【\\s*第\\s*${n}\\s*步`);
++  let inStep = false;
++  for (const raw of steps) {
++    const line = raw.trim();
++    if (header.test(line)) {
++      inStep = true;
++      continue;
++    }
++    if (!inStep) continue;
++    if (/^【/.test(line) && !header.test(line)) break;
++    if (/动作\s*[：:]/.test(line)) {
++      const action = parseActionLine(line);
++      if (action && "locator" in action) return action.locator;
++      return null;
++    }
++  }
++  return null;
++}
++
++/**
++ * Fallback: derive branch nodes from the prompt's if/else convention.
++ *
++ * A prompt may contain SEVERAL independent branch steps, e.g.
++ *
++ *   【第4步 …】如果第3步是 TEST PASSED：…如果第3步是 TEST FAILED：…
++ *   【第9步 …】如果第8步是 TEST PASSED：…如果第8步是 TEST FAILED：…
++ *
++ * Conditions are grouped by the step number they reference, and every group
++ * becomes its own `if` node. (The earlier version merged all "如果第N步" pairs
++ * into a single node, which silently dropped the second branch.)
++ */
++/**
++ * Explicit condition for a branch step:
++ *
++ *   判断依据：页面上是否出现“查看”按钮
++ *
++ * Preferred over guessing from the previous step's 动作 line: the step before a
++ * branch is often an input/query step, whose "action locator" is an input box and
++ * makes a useless probe.
++ */
++function probeFromHint(steps: string[], headerIdx: number): LocatorSpec | null {
++  for (let j = headerIdx; j < steps.length; j++) {
++    const line = steps[j].trim();
++    if (j > headerIdx && /^【/.test(line)) break;
++    const m = line.match(/判断依据\s*[：:]\s*(.*)$/);
++    if (!m) continue;
++    const name = quoted(m[1]);
++    if (!name) continue;
++    const isMenu = /(菜单|导航)/.test(m[1]);
++    return isMenu
++      ? { by: "role", role: "menuitem", name }
++      : { by: "role", role: "button", name };
++  }
++  return null;
++}
++
++/** Walk back from a line to its enclosing 【第N步 …】 header. */
++function headerIndexOf(steps: string[], idx: number): number {
++  for (let j = idx; j >= 0; j--) if (/^【/.test(steps[j].trim())) return j;
++  return 0;
++}
++
++function parseFromPrompt(steps: string[]): BranchNode[] {
++  const condRe = /如果\s*第\s*(\d+)\s*步是\s*TEST\s+(PASSED|FAILED)/i;
++  const hits = steps
++    .map((line, idx) => ({ line: line.trim(), idx, m: line.match(condRe) }))
++    .filter((h) => h.m);
++  if (hits.length < 2) return [];
++
++  // Group consecutive PASSED/FAILED pairs by the step number they test.
++  const groups: { stepNo: number; hits: typeof hits }[] = [];
++  for (const h of hits) {
++    const stepNo = Number(h.m![1]);
++    const last = groups[groups.length - 1];
++    if (last && last.stepNo === stepNo) last.hits.push(h);
++    else groups.push({ stepNo, hits: [h] });
++  }
++
++  const nodes: BranchNode[] = [];
++
++  for (const group of groups) {
++    const headerIdx = headerIndexOf(steps, group.hits[0].idx);
++    const probe = probeFromHint(steps, headerIdx) ?? stepLocator(steps, group.stepNo);
++    if (!probe) continue;
++
++    const then: CompiledAction[] = [];
++    const els: CompiledAction[] = [];
++
++    for (const h of group.hits) {
++      const keyword = h.m![2].toUpperCase();
++      // Scan the block right after this condition line; a new 【第N步】 header
++      // or a 注意 line ends it, so later steps are never swallowed.
++      for (let j = h.idx + 1; j < steps.length; j++) {
++        const line = steps[j].trim();
++        if (!line) continue;
++        if (/^【/.test(line) || /^注意/.test(line)) break;
++        if (condRe.test(line)) break; // next if/else pair of the same step
++        const action = parseActionLine(line);
++        if (!action) continue;
++        (keyword === "PASSED" ? then : els).push(action);
++      }
++    }
++
++    if (then.length === 0 && els.length === 0) continue;
++
++    if (then.length > 0) {
++      const name = (probe as any).name as string | undefined;
++      const enters = then.some((a) => "locator" in a && (a as any).locator?.name === name);
++      if (!enters && name && (probe as any).role === "menuitem") {
++        then.unshift({
++          kind: "click",
++          locator: probe,
++          fallbacks: [{ by: "text", text: name, exact: false }],
++        });
++      }
++    }
++
++    nodes.push({
++      condition: { locator: probe, timeoutMs: 3000 },
++      then: { actions: pruneDanglingDismiss(then), nodes: [] },
++      else: { actions: pruneDanglingDismiss(els), nodes: [] },
++      source: "prompt",
++      // Where this branch sits in the prompt (used to interleave synthesised
++      // navigation steps in the right order).
++      stepNo: group.stepNo + 1,
++    } as BranchNode);
++  }
++
++  return nodes;
++}
++
++/** All action targets inside a plan (used to trim the linear case actions). */
++export function planTargets(plan: BranchPlan): Set<string> {
++  const out = new Set<string>();
++  const walkBlock = (b: BranchBlock) => {
++    for (const a of b.actions) {
++      const loc: any = (a as any).locator;
++      if (loc?.name) out.add(String(loc.name));
++      if (loc?.text) out.add(String(loc.text));
++      if ((a as any).url) out.add(String((a as any).url));
++    }
++    for (const n of b.nodes) walkNode(n);
++  };
++  const walkNode = (n: BranchNode) => {
++    const loc: any = n.condition.locator;
++    if (loc?.name) out.add(String(loc.name));
++    if (loc?.text) out.add(String(loc.text));
++    walkBlock(n.then);
++    walkBlock(n.else);
++  };
++  plan.nodes.forEach(walkNode);
++  return out;
++}
++
++/**
++ * Merge the two sources of truth.
++ *
++ * DECISION lines are richer (the model states the path it did NOT take), but the
++ * agent often emits them for only one of several branch steps — or drops them as
++ * soon as it stops early. Returning the DECISION nodes alone therefore silently
++ * loses the branches the prompt still describes. Prompt-derived nodes fill the
++ * gaps; duplicates (same condition element) are dropped.
++ */
++export function parseBranchPlan(steps: string[], agentText = ""): BranchPlan | null {
++  const decisions = parseDecisionNodes(agentText);
++  const derived = parseFromPrompt(steps ?? []);
++
++  const keyOf = (n: BranchNode): string => {
++    const loc: any = n.condition?.locator ?? {};
++    return String(loc.name ?? loc.text ?? "")
++      .replace(/\s+/g, "")
++      .toLowerCase();
++  };
++
++  const merged: BranchNode[] = [...decisions];
++  const seen = new Map<string, BranchNode>();
++  for (const node of merged) {
++    const k = keyOf(node);
++    if (k) seen.set(k, node);
++  }
++
++  for (const node of derived) {
++    const k = keyOf(node);
++    const existing = k ? seen.get(k) : undefined;
++    if (existing) {
++      // A DECISION line may describe only one side (often `then=` empty when the
++      // model said found=false) while the prompt spells out both blocks. Filling
++      // the gaps keeps the branch complete — and keeps its recorded actions
++      // anchored, so they don't linger in the linear stream as unconditional clicks.
++      if (existing.then.actions.length === 0 && node.then.actions.length > 0) {
++        existing.then = node.then;
++      }
++      if (existing.else.actions.length === 0 && node.else.actions.length > 0) {
++        existing.else = node.else;
++      }
++      continue;
++    }
++    if (k) seen.set(k, node);
++    merged.push(node);
++  }
++
++  if (merged.length === 0) return null;
++
++  const parts: string[] = [];
++  if (decisions.length) parts.push(`${decisions.length} from DECISION lines`);
++  const filled = merged.length - decisions.length;
++  if (filled > 0) parts.push(`${filled} derived from prompt`);
++
++  return {
++    schema: "promptwright.branches/2",
++    nodes: merged,
++    note: parts.join(" + "),
++  };
++}
+diff --git a/packages/core/src/compiler/decisions.ts b/packages/core/src/compiler/decisions.ts
+new file mode 100644
+index 0000000..f27bcbe
+--- /dev/null
++++ b/packages/core/src/compiler/decisions.ts
+@@ -0,0 +1,170 @@
++/**
++ * Decision records (`DECISION|...`) emitted by the agent while it runs.
++ *
++ * The agent is told to announce every if/else decision it takes:
++ *
++ *   DECISION|check=问卷管理|found=false|then=click 问卷管理; goto https://cn.bing.com/|else=click 问卷审批
++ *
++ * Because the model states BOTH branches (not only the one it took), the compiled
++ * plan can replay either path depending on what the page looks like at run time.
++ */
++
++import type { CompiledAction, LocatorSpec } from "./types.js";
++
++export interface BranchBlock {
++  actions: CompiledAction[];
++  nodes: BranchNode[];
++  assertions?: unknown[];
++}
++
++export interface BranchNode {
++  condition: { locator: LocatorSpec; timeoutMs?: number };
++  then: BranchBlock;
++  else: BranchBlock;
++  /** What the model actually observed, for reference. */
++  observed?: boolean;
++  source: "decision" | "prompt";
++}
++
++/**
++ * Playwright snapshot refs (`e111`) are meaningless outside the recording session:
++ * replaying them clicks whatever happens to sit at that slot. Drop them.
++ */
++const REF_NAME_RE = /^e\d+$/i;
++
++/**
++ * Actions that mutate data. A branch block is generated from the model's own
++ * description of BOTH paths, so it must never invent a state-changing click the
++ * user never asked for (e.g. "重新打开" appearing as the first action of `then`).
++ */
++const DESTRUCTIVE_NAMES = new Set([
++  "重新打开",
++  "关闭",
++  "删除",
++  "审批通过",
++  "审批拒绝",
++  "提交",
++  "暂存",
++  "保存",
++  "应用",
++  "生成并下载",
++  "退出",
++]);
++
++/** Buttons that only dismiss a dialog — meaningless on their own. */
++const DISMISS_NAMES = new Set(["取消", "关闭", "确定关闭", "Close this dialog"]);
++
++/**
++ * If a block contains nothing but dismiss clicks, the dialog it was meant to
++ * close was never opened (the model hallucinated the branch). Drop them: a stray
++ * "取消" click would otherwise fail on a page with no dialog.
++ */
++export function pruneDanglingDismiss(actions: CompiledAction[]): CompiledAction[] {
++  const nameOf = (a: any) => String(a?.locator?.name ?? a?.locator?.text ?? "");
++  const hasReal = actions.some((a) => !DISMISS_NAMES.has(nameOf(a)));
++  return hasReal ? actions : [];
++}
++
++export function isRefName(name: string): boolean {
++  return REF_NAME_RE.test(name.trim());
++}
++
++export function isDestructiveName(name: string): boolean {
++  return DESTRUCTIVE_NAMES.has(name.trim());
++}
++
++function locatorForCheck(check: string): LocatorSpec {
++  return { by: "text", text: check, exact: false };
++}
++
++/** Parse one branch action phrase, e.g. `click 问卷管理`, `goto https://x`. */
++export function parseActionPhrase(phrase: string): CompiledAction | null {
++  const p = phrase.trim().replace(/^[-•\s]+/, "");
++  if (!p) return null;
++
++  const url = p.match(/https?:\/\/[^\s;]+/);
++  if (url && /(goto|open|navigate|打开|访问|导航)/i.test(p)) {
++    return { kind: "goto", url: url[0] };
++  }
++
++  const fill = p.match(/fill\s+([^\s=]+)\s*=\s*(.+)$/i);
++  if (fill) {
++    return {
++      kind: "fill",
++      locator: { by: "role", role: "textbox", name: fill[1].trim() },
++      fallbacks: [{ by: "placeholder", placeholder: fill[1].trim() }],
++      value: fill[2].trim(),
++    };
++  }
++
++  const click = p.match(/(?:click|press|点击|单击|进入|选择|选中)\s*(.+)$/i);
++  if (!click) return null;
++
++  const raw = click[1].trim().replace(/^["“]([^"”]+)["”]$/, "$1");
++  if (!raw) return null;
++  // Refs and state-changing buttons are never valid branch actions.
++  if (isRefName(raw) || isDestructiveName(raw)) return null;
++
++  const isMenu = /(菜单|导航|menu)/i.test(p);
++  const stripped = raw.replace(/\s+/g, "");
++  // The page's own labels carry no spaces ("导出XML报表"), so when the model writes
++  // "导出 XML 报表" the space-free form must be tried FIRST — otherwise every such
++  // click burns its full timeout before the fallback saves it.
++  const primary = stripped !== raw ? stripped : raw;
++  const fallbacks: LocatorSpec[] = isMenu
++    ? [{ by: "text", text: raw, exact: false }]
++    : [
++        { by: "role", role: "button", name: primary },
++        { by: "text", text: raw, exact: false },
++        { by: "role", role: "button", name: raw },
++      ];
++
++  return {
++    kind: "click",
++    locator: isMenu
++      ? { by: "role", role: "menuitem", name: raw }
++      : { by: "text", text: primary, exact: false },
++    fallbacks,
++  };
++}
++
++function parseActionList(text: string): CompiledAction[] {
++  return text
++    .split(/[;；]/)
++    .map(parseActionPhrase)
++    .filter((a): a is CompiledAction => a !== null);
++}
++
++/** Extract `DECISION|` lines from any agent text. */
++export function parseDecisionNodes(...texts: string[]): BranchNode[] {
++  const nodes: BranchNode[] = [];
++  for (const text of texts) {
++    if (!text) continue;
++    for (const line of text.split(/\r?\n/)) {
++      const trimmed = line.trim();
++      if (!/^DECISION\s*\|/i.test(trimmed)) continue;
++
++      const fields: Record<string, string> = {};
++      for (const part of trimmed.split("|").slice(1)) {
++        const eq = part.indexOf("=");
++        if (eq < 0) continue;
++        fields[part.slice(0, eq).trim().toLowerCase()] = part.slice(eq + 1).trim();
++      }
++
++      const check = fields["check"];
++      if (!check) continue;
++
++      const thenActions = pruneDanglingDismiss(parseActionList(fields["then"] ?? ""));
++      const elseActions = pruneDanglingDismiss(parseActionList(fields["else"] ?? ""));
++
++      nodes.push({
++        condition: { locator: locatorForCheck(check), timeoutMs: 3000 },
++        then: { actions: thenActions, nodes: [] },
++        else: { actions: elseActions, nodes: [] },
++        observed: /^(true|yes|1|是)$/i.test(fields["found"] ?? ""),
++        source: "decision",
++      });
++    }
++  }
++  return nodes;
++}
+diff --git a/packages/core/src/compiler/extract.ts b/packages/core/src/compiler/extract.ts
+new file mode 100644
+index 0000000..cecdd18
+--- /dev/null
++++ b/packages/core/src/compiler/extract.ts
+@@ -0,0 +1,375 @@
++/**
++ * Extract deterministic actions from a recorded Copilot session.
++ *
++ * Input: `.copilot/session-state/<sessionId>/events.jsonl`
++ * The agent drives the browser through `playwright-cli` via `run_command`, and the
++ * CLI echoes back the exact Playwright code it executed ("### Ran Playwright code").
++ * That echo is what makes LLM-free replay possible: it is already locator-based
++ * (getByRole/getByText), not snapshot-ref based (e2/e15), so it stays stable.
++ */
++
++import { readFileSync } from "fs";
++import type { CompiledAction, LocatorSpec } from "./types.js";
++
++interface RawEvent {
++  type?: string;
++  data?: Record<string, any>;
++}
++
++export interface ExtractedRun {
++  actions: CompiledAction[];
++  /** Page snapshots in order (raw YAML text), used to compile assertions. */
++  snapshots: string[];
++  /** Natural-language prompts the user sent in this session. */
++  prompts: string[];
++  /** Final assistant message (contains TEST PASSED / TEST FAILED). */
++  finalMessage: string;
++  /** Every non-empty assistant utterance, in order (per-step reports may span turns). */
++  agentTexts: string[];
++  model?: string;
++  cwd?: string;
++  notes: string[];
++}
++
++/* ------------------------------------------------------------------ */
++/* helpers                                                             */
++/* ------------------------------------------------------------------ */
++
++function unwrapCommandResult(result: any): { stdout: string; ok: boolean } {
++  if (result && typeof result === "object" && "content" in result) {
++    const raw = (result as any).content;
++    if (typeof raw === "string") {
++      try {
++        const parsed = JSON.parse(raw);
++        if (parsed && typeof parsed === "object") {
++          return { stdout: String(parsed.stdout ?? ""), ok: parsed.ok !== false };
++        }
++      } catch {
++        return { stdout: raw, ok: true };
++      }
++      return { stdout: raw, ok: true };
++    }
++  }
++  if (typeof result === "string") return { stdout: result, ok: true };
++  return { stdout: "", ok: true };
++}
++
++/** `'x'` / `"x"` -> `x`, honouring basic escapes. */
++export function unquoteJsLiteral(lit: string): string {
++  const t = lit.trim();
++  if (t.length >= 2) {
++    const q = t[0];
++    if ((q === "'" || q === '"') && t[t.length - 1] === q) {
++      const body = t.slice(1, -1);
++      return body.replace(/\\(['"\\])/g, "$1").replace(/\\n/g, "\n");
++    }
++  }
++  return t;
++}
++
++function parseLocator(expr: string): LocatorSpec | null {
++  // page.getByRole('textbox', { name: '报表代码' })
++  let m = expr.match(/getByRole\(\s*['"]([^'"]+)['"]\s*(?:,\s*\{([^}]*)\})?\s*\)/);
++  if (m) {
++    const role = m[1];
++    const attrs = m[2] || "";
++    const name = attrs.match(/name:\s*(['"])(.*?)\1/);
++    const nth = expr.match(/\.nth\((\d+)\)/);
++    const base = name ? { by: "role" as const, role, name: name[2] } : { by: "role" as const, role };
++    return nth ? { ...base, nth: Number(nth[1]) } : base;
++  }
++  m = expr.match(/getByText\(\s*(['"])(.*?)\1\s*(?:,\s*\{([^}]*)\})?\s*\)/);
++  if (m) {
++    const exact = /\bexact:\s*true\b/.test(m[3] || "");
++    return { by: "text", text: m[2], exact };
++  }
++  m = expr.match(/getByLabel\(\s*(['"])(.*?)\1\s*\)/);
++  if (m) return { by: "label", label: m[2] };
++  m = expr.match(/getByPlaceholder\(\s*(['"])(.*?)\1\s*\)/);
++  if (m) return { by: "placeholder", placeholder: m[2] };
++  const cssM = expr.match(/locator\(\s*(['"])(.*?)\1\s*\)([\s\S]*)/);
++  if (cssM) {
++    let selector = cssM[2];
++    const rest = cssM[3] || "";
++    // playwright-cli often emits locator('div').filter({ hasText: /^请选择报表$/ }).nth(4)
++    const hasText = rest.match(/filter\(\s*\{\s*hasText:\s*(?:\/\^?(.*?)\$?\/|(['"])(.*?)\2)/);
++    if (hasText) {
++      const t = (hasText[1] ?? hasText[3] ?? "").trim();
++      if (t) selector += `:has-text("${t.replace(/"/g, '\\"')}")`;
++    }
++    const nth = rest.match(/\.nth\((\d+)\)/);
++    return nth
++      ? { by: "css", selector, nth: Number(nth[1]) }
++      : { by: "css", selector };
++  }
++  return null;
++}
++
++/**
++ * Selectors that are guaranteed to match many nodes (a bare tag with no class,
++ * id, attribute or descendant). Playwright strict mode will throw on these.
++ */
++function isTooBroadSelector(selector: string): boolean {
++  const s = selector.trim();
++  if (!s) return true;
++  // exactly one bare element name, e.g. "div" / "span" / "body"
++  return /^[a-zA-Z][a-zA-Z0-9]*$/.test(s) && !/^(svg|iframe)$/i.test(s);
++}
++
++function describeLocatorForNotes(spec: LocatorSpec): string {
++  if (spec.by === "css") return `css=${spec.selector}`;
++  if (spec.by === "role") return `role=${spec.role}${spec.name ? ` name="${spec.name}"` : ""}`;
++  if (spec.by === "text") return `text=${spec.text}`;
++  if (spec.by === "label") return `label=${spec.label}`;
++  return `placeholder=${spec.placeholder}`;
++}
++
++/** Turn one echoed `page.xxx(...)` statement into a CompiledAction. */
++export function codeToAction(code: string): CompiledAction | null {
++  const goto = code.match(/page\.goto\(\s*(['"])(.*?)\1/);
++  if (goto) return { kind: "goto", url: goto[2] };
++
++  // Find the TERMINAL action call. Everything before it is the locator chain
++  // (which may include .filter({hasText}) and .nth(n) — do not truncate it).
++  const terminalRe = /\.(fill|click|dblclick|press|selectOption|check|uncheck)\(/g;
++  let match: RegExpExecArray | null;
++  let last: { index: number; method: string } | null = null;
++  while ((match = terminalRe.exec(code))) {
++    last = { index: match.index, method: match[1] };
++  }
++  if (!last) return null;
++
++  const locatorExpr = code.slice(0, last.index);
++  const argsStart = last.index + last.method.length + 2; // ".method(" -> char after "("
++  const args = code.slice(argsStart, code.lastIndexOf(")"));
++
++  const locator = parseLocator(locatorExpr);
++  if (!locator) return null;
++
++  const method = last.method;
++  if (method === "click" || method === "dblclick") return { kind: "click", locator };
++  if (method === "check" || method === "uncheck") return { kind: "check", locator };
++  if (method === "fill" || method === "selectOption") {
++    return { kind: method, locator, value: unquoteJsLiteral(args) };
++  }
++  if (method === "press") return { kind: "press", locator, key: unquoteJsLiteral(args) };
++  return null;
++}
++
++/** Pull the `### Ran Playwright code` block, if the CLI echoed one. */
++export function extractPlaywrightCode(stdout: string): string | null {
++  const m = stdout.match(/###\s*Ran Playwright code\s*```(?:js|ts|javascript)?\s*\n([\s\S]*?)```/);
++  return m ? m[1].trim() : null;
++}
++
++/* ------------------------------------------------------------------ */
++/* main extractor                                                      */
++/* ------------------------------------------------------------------ */
++
++const SKIP_TOOLS = new Set(["echo", "powershell", "bash"]);
++
++/**
++ * Models often wrap the CLI call in a shell:
++ *   powershell -Command "playwright-cli -s=x fill \".el-dialog input\" 1"
++ *   cmd /c "playwright-cli -s=x click e12"
++ * The wrapper's stdout still carries the "### Ran Playwright code" block, but the
++ * command string itself doesn't start with `playwright-cli`, so the compiler used to
++ * skip it — which is how an entire 14-field form got dropped from case.json.
++ * Unwrap the inner command so the action still compiles.
++ */
++function unwrapShell(command: string): string {
++  const ps = command.match(/^(?:powershell(?:\.exe)?|pwsh)(?:\s+-\w+)*\s+-Command\s+([\s\S]+)$/i);
++  if (ps) {
++    let inner = ps[1].trim();
++    if ((inner.startsWith('"') && inner.endsWith('"')) || (inner.startsWith("'") && inner.endsWith("'"))) {
++      inner = inner.slice(1, -1);
++    }
++    if (/playwright-cli/i.test(inner)) return inner.trim();
++  }
++  const cmd = command.match(/^cmd(?:\.exe)?\s+\/c\s+([\s\S]+)$/i);
++  if (cmd) {
++    let inner = cmd[1].trim().replace(/^"|"$/g, "");
++    if (/playwright-cli/i.test(inner)) return inner.trim();
++  }
++  return command;
++}
++
++
++/**
++ * Rebuild the intended action straight from the command string.
++ *
++ * A failed command prints no "### Ran Playwright code" block, so the old compiler
++ * dropped it — which meant a step for a not-yet-implemented button disappeared from
++ * the case entirely. Keeping it as `optional` preserves the step: it is skipped today
++ * and starts working on its own once the feature exists.
++ */
++function actionFromCommand(command: string): CompiledAction | null {
++  const m = command.match(/playwright-cli(?:\s+-s=\S+)?\s+(click|fill)\s+([\s\S]+)$/);
++  if (!m) return null;
++  const verb = m[1].toLowerCase();
++  const rest = m[2].trim();
++  if (!rest) return null;
++
++  if (verb === "click") {
++    const target = rest.replace(/^["'“”]/, "").replace(/["'“”]$/, "").trim();
++    if (!target || /^e\d+$/i.test(target)) return null;
++    const role = target.match(/^role=([a-zA-Z]+)(?:\[name=["']?(.+?)["']?\])?$/);
++    if (role) {
++      return {
++        kind: "click",
++        locator: role[2]
++          ? { by: "role", role: role[1] as any, name: role[2] }
++          : ({ by: "role", role: role[1] } as LocatorSpec),
++        optional: true,
++      } as CompiledAction;
++    }
++    if (target.includes(">>") || /^[.#[:]/.test(target)) {
++      return { kind: "click", locator: { by: "css", selector: target }, optional: true } as CompiledAction;
++    }
++    return { kind: "click", locator: { by: "text", text: target, exact: false }, optional: true } as CompiledAction;
++  }
++
++  const space = rest.search(/\s/);
++  if (space < 0) return null;
++  const sel = rest.slice(0, space);
++  const value = rest.slice(space + 1).trim();
++  if (!sel || !value) return null;
++  if (sel.includes(">>") || /^[.#[:]/.test(sel)) {
++    return { kind: "fill", locator: { by: "css", selector: sel }, value, optional: true } as CompiledAction;
++  }
++  return null;
++}
++
++export function extractFromEvents(eventsPath: string): ExtractedRun {
++  const lines = readFileSync(eventsPath, "utf-8").split(/\r?\n/);
++  const starts = new Map<string, RawEvent["data"]>();
++  const results = new Map<string, { stdout: string; ok: boolean }>();
++  const ordered: string[] = [];
++  const snapshots: string[] = [];
++  const prompts: string[] = [];
++  const notes: string[] = [];
++  let finalMessage = "";
++  const agentTexts: string[] = [];
++  let model: string | undefined;
++  let cwd: string | undefined;
++
++  for (const line of lines) {
++    if (!line.trim()) continue;
++    let e: RawEvent;
++    try {
++      e = JSON.parse(line);
++    } catch {
++      continue;
++    }
++    const d = e.data || {};
++
++    if (e.type === "session.start") {
++      model = d.selectedModel;
++      cwd = d.context?.cwd;
++    } else if (e.type === "user.message") {
++      if (typeof d.content === "string" && d.content.trim()) prompts.push(d.content.trim());
++    } else if (e.type === "assistant.message") {
++      if (typeof d.content === "string" && d.content.trim()) {
++        finalMessage = d.content.trim();
++        agentTexts.push(finalMessage);
++      }
++    } else if (e.type === "tool.execution_start") {
++      const id = String(d.toolCallId || "");
++      if (id) {
++        starts.set(id, d);
++        ordered.push(id);
++      }
++    } else if (e.type === "tool.execution_complete") {
++      const id = String(d.toolCallId || "");
++      results.set(id, unwrapCommandResult(d.result));
++    }
++  }
++
++  const actions: CompiledAction[] = [];
++  for (const id of ordered) {
++    const start = starts.get(id);
++    if (!start) continue;
++    const tool = String(start.toolName || "");
++    const args = start.arguments || {};
++    const rawCommand = typeof args.command === "string" ? args.command : "";
++    const command = unwrapShell(rawCommand);
++
++    // `powershell` / `bash` are shell tools, but models frequently use them to run
++    // the CLI: powershell -Command "playwright-cli ... fill ...". Those still produce
++    // replayable browser code, so they must not be skipped wholesale.
++    const wrappedBrowser = command !== rawCommand && /playwright-cli/i.test(command);
++    if (SKIP_TOOLS.has(tool) && !wrappedBrowser) {
++      notes.push(`skipped non-browser tool: ${tool}`);
++      continue;
++    }
++    if (!SKIP_TOOLS.has(tool) && tool !== "run_command") continue;
++
++    const res = results.get(id);
++    if (!res) {
++      notes.push(`skipped (no result recorded): ${command.slice(0, 80)}`);
++      continue;
++    }
++    if (res.ok === false) {
++      const rescue = actionFromCommand(command);
++      if (rescue) {
++        actions.push(rescue);
++        notes.push(`FAILED step kept as optional: ${command.slice(0, 80)}`);
++      } else {
++        notes.push(`skipped FAILED command (inner ok=false): ${command.slice(0, 80)}`);
++      }
++      continue;
++    }
++    const stdout = res.stdout;
++
++    // Snapshot command: not an action, but the DOM evidence for assertions.
++    if (/\bsnapshot\b/.test(command)) {
++      const m = stdout.match(/###\s*Snapshot\s*```yaml\s*\n([\s\S]*?)```/);
++      if (m) snapshots.push(m[1].trim());
++      continue;
++    }
++    if (/\battach\b/.test(command)) {
++      notes.push("skipped attach (session setup)");
++      continue;
++    }
++
++    const code = extractPlaywrightCode(stdout);
++    if (code) {
++      const action = codeToAction(code);
++      if (action) {
++        // playwright-cli echoes the literal the model passed. Models sometimes
++        // wrap the value in quotes, which changes what the page receives
++        // (e.g. fill('"T-B-999"')). Strip the stray wrapper and say so.
++        if ((action.kind === "fill" || action.kind === "selectOption") && /^".*"$/.test(action.value)) {
++          notes.push(`cleaned stray quotes from ${action.kind} value: ${action.value}`);
++          action.value = action.value.slice(1, -1);
++        }
++        if ("locator" in action && action.locator.by === "css" && isTooBroadSelector(action.locator.selector)) {
++          notes.push(
++            `skipped OVER-BROAD locator (${describeLocatorForNotes(action.locator)}) from: ${code.slice(0, 70)}`
++          );
++          continue;
++        }
++        if ("locator" in action && action.locator.by === "role" && !action.locator.name) {
++          notes.push(`warning: role without accessible name (may be ambiguous): ${action.locator.role}`);
++        }
++        actions.push(action);
++        continue;
++      }
++    }
++
++    // No echoed code => the command never actually performed a Playwright action
++    // (bad ref, invalid flag, help output). Recording it would guarantee a failed
++    // replay, so drop it instead of storing a fatal `raw` step.
++    notes.push(`skipped command without replayable Playwright code: ${command.slice(0, 80)}`);
++  }
++
++  return { actions, snapshots, prompts, finalMessage, agentTexts, model, cwd, notes };
++}
++
++/** Split a multi-line natural-language prompt into individual steps. */
++export function splitSteps(prompt: string): string[] {
++  return prompt
++    .split(/\r?\n/)
++    .map((l) => l.trim())
++    .filter((l) => l.length > 0);
++}
+diff --git a/packages/core/src/compiler/index.ts b/packages/core/src/compiler/index.ts
+new file mode 100644
+index 0000000..30570db
+--- /dev/null
++++ b/packages/core/src/compiler/index.ts
+@@ -0,0 +1,678 @@
++/**
++ * Case compiler — turn one recorded agent run into a deterministic, LLM-free case.
++ *
++ * Pipeline:
++ *   1. extract    events.jsonl  -> actions + snapshots + verdict   (no model)
++ *   2. assertions natural language + snapshot -> expect() list      (model, once)
++ *   3. store      cases/<name>/{case.json, README.md}
++ *   4. run        Playwright interpreter                            (no model)
++ */
++
++import path from "path";
++import { compileAssertions, type ProviderConfig } from "./assertions.js";
++import { extractFromEvents, splitSteps } from "./extract.js";
++import { writeCase } from "./store.js";
++import { parseBranchPlan, planTargets } from "./branches.js";
++import { parseScript } from "./script.js";
++import type { CaseFile, CompiledAction } from "./types.js";
++import { foldedNoteList } from "./notes.js";
++
++export * from "./types.js";
++export { extractFromEvents, splitSteps, codeToAction, extractPlaywrightCode, unquoteJsLiteral } from "./extract.js";
++export { compileAssertions } from "./assertions.js";
++export type { ProviderConfig, CompileAssertionsInput, CompileAssertionsResult } from "./assertions.js";
++export { runCase, locatorForSpec } from "./runner.js";
++export type { PlaywrightModule, RunCaseOptions } from "./runner.js";
++export { writeCase, readCase, listCases, caseDir, casesRoot, renderStartCmd, renderBranchStartCmd, writeStartCmd } from "./store.js";
++export { parseBranchPlan, planTargets } from "./branches.js";
++export { parseDecisionNodes } from "./decisions.js";
++export { parseScript, parseSelectorToken } from "./script.js";
++export type { BranchPlan } from "./branches.js";
++
++export interface CompileCaseOptions {
++  /** Absolute path to `<session>/events.jsonl`. */
++  eventsPath: string;
++  /** Case name (folder under `cases/`). */
++  name?: string;
++  /** Repo root that receives the `cases/` folder. */
++  repoRoot: string;
++  /** Provider for the one-time assertion compile. Omit to use the rules fallback. */
++  provider?: ProviderConfig;
++  /** Timeout for the assertion-compile model call. */
++  timeoutMs?: number;
++  /** Override the natural-language steps (defaults to the recorded user messages). */
++  steps?: string[];
++  /**
++   * Assertion source. `auto` (default): prompt-declared `断言：` lines when present,
++   * otherwise model/rules. `none`: no assertions at all — the case then passes as
++   * long as every action executes (natural-language-only authoring).
++   */
++  assertions?: "auto" | "none";
++  /**
++   * `auto` (default): use the prompt-as-script mode when the prompt declares at
++   * least 3 `动作：` lines, otherwise replay the recorded actions.
++   * `script`: always compile from the prompt. `record`: always use the recording.
++   */
++  mode?: "auto" | "script" | "record";
++}
++
++export interface CompileCaseResult {
++  caseFile: CaseFile;
++  dir: string;
++  warnings: string[];
++}
++
++export interface CompileCaseDraftResult {
++  caseFile: CaseFile;
++  warnings: string[];
++}
++
++/**
++ * Aggregate verdict: PASSED only when every mention passed; a single FAILED wins.
++ * Works on one message or on several concatenated turns.
++ */
++function deriveVerdict(message: string): { verdict?: string; reason?: string } {
++  if (!message) return {};
++
++  const mentions = [...message.matchAll(/TEST\s+(PASSED|FAILED)/gi)];
++  if (mentions.length === 0) return {};
++
++  const failed = mentions.filter((m) => /FAILED/i.test(m[1]));
++  if (failed.length > 0) {
++    // Reason: the last line that carries a FAILED verdict plus trailing detail.
++    const failedLines = message
++      .split(/\r?\n/)
++      .map((l) => l.trim())
++      .filter((l) => /TEST\s+FAILED/i.test(l) && !/^RESULT\s*[:：]/i.test(l));
++    const lastFailed = failedLines[failedLines.length - 1] || "";
++    const reason = lastFailed
++      .replace(/^.*?TEST\s+FAILED\s*[:：-]?\s*/i, "")
++      .trim();
++    return {
++      verdict: "TEST FAILED",
++      reason: reason ? reason.slice(0, 300) : "at least one step reported TEST FAILED",
++    };
++  }
++
++  return { verdict: "TEST PASSED" };
++}
++
++/**
++ * Recover "trial and error" steps from the natural-language prompt.
++ *
++ * A weak local model often inspects the page, decides a control does not exist and
++ * never issues a command — so nothing is recorded. To keep the case useful when the
++ * environment later gains those controls, we synthesise SOFT steps marked
++ * `optional`, each with a role-first locator plus a text fallback:
++ *
++ *   "点击"导出为 PDF"按钮"  -> click role=button[name=导出为 PDF]  (fallback: text)
++ *   "进入"问卷管理"页面"     -> click role=menuitem[name=问卷管理] (fallback: link/text)
++ *   "选择"T-Q-4"这一项"      -> click text=T-Q-4                 (fallback: role=option)
++ *   "在"报表周期"里填入111"  -> fill  role=textbox[name=报表周期]   (fallback: placeholder)
++ */
++function synthesizeOptionalActions(
++  steps: string[],
++  actions: CompiledAction[]
++): { added: CompiledAction[]; addedSteps: number[]; notes: string[] } {
++  const added: CompiledAction[] = [];
++  const addedSteps: number[] = [];
++  let stepIdx = 0;
++  const notes: string[] = [];
++  const seen = new Set<string>();
++  const normName = (v: unknown) => String(v ?? "").replace(/\s+/g, "").toLowerCase();
++  const existingNames = new Set<string>();
++  for (const a of actions) {
++    const loc: any = (a as any).locator;
++    const n = normName(loc?.name ?? loc?.text ?? (a as any).url);
++    if (n) existingNames.add(n);
++  }
++  const already = (text: string) => existingNames.has(normName(text));
++
++  // Prompt lines may spell out a CSS selector fill:
++  //   - 第1行 … ← fill .el-dialog:visible>>.el-table__body>>tr:nth-child(1)>>input.el-input__inner 1
++  // These are compiled verbatim so the case doesn't depend on the model remembering to
++  // run them (and ref-based fills compile to dead #el-id selectors).
++  const cssFill = /(?:^|[^\w-])fill\s+(\.?[^\s"“”]*>>[^\s"“”]*|\.el-[^\s"“”]+)\s+([^\s"“”]{1,40})\s*$/;
++
++  const quotedClick = /(点击|单击|进入|打开)\s*[^"“”]{0,12}["“]([^"”]{1,30})["”]/;
++  // 动词写在引号后面：「找到文字为“问卷填报”的菜单项并点击」
++  const quotedClickAfter = /["“]([^"”]{1,30})["”][^。\n]{0,24}?(点击|单击)/;
++  const quotedPick = /(选择|选中)\s*[^"“”]{0,12}["“]([^"”]{1,30})["”]/;
++  const fillStep = /在\s*["“]([^"”]{1,20})["”]\s*[^，。（）]{0,10}?(?:填入|输入)\s*["“]?([^"”（），。\s]{1,20})["”]?/;
++
++  const push = (a: CompiledAction, note: string) => {
++    if (added.length >= 30) return;
++    added.push(a);
++    addedSteps.push(stepIdx);
++    notes.push(note);
++  };
++
++  // Map every prompt line to the step heading it belongs to (【第N步 …】).
++  const stepNumbers: number[] = [];
++  let currentStep = 0;
++  for (const line of steps) {
++    const heading = line.match(/第\s*(\d+)\s*步/);
++    if (heading) currentStep = Number(heading[1]);
++    stepNumbers.push(currentStep);
++  }
++
++  for (let i = 0; i < steps.length; i++) {
++    const step = steps[i];
++    stepIdx = stepNumbers[i] ?? stepIdx;
++    if (added.length >= 30) break;
++
++    const cf = step.match(cssFill);
++    if (cf) {
++      const selector = cf[1].trim();
++      const value = cf[2].trim();
++      const key = `cssfill:${selector}:${value}`.toLowerCase();
++      if (selector && value && !seen.has(key) && !already(selector)) {
++        seen.add(key);
++        push(
++          {
++            kind: "fill",
++            locator: { by: "css", selector },
++            value,
++            optional: true,
++          },
++          `fill compiled from prompt selector: ${selector} = ${value}`
++        );
++        continue;
++      }
++    }
++
++    const f = step.match(fillStep);
++    if (f) {
++      const field = f[1].trim();
++      const value = f[2].trim();
++      const key = `fill:${field}:${value}`.toLowerCase();
++      if (field.length >= 2 && value && !seen.has(key) && !already(field)) {
++        seen.add(key);
++        push(
++          {
++            kind: "fill",
++            locator: { by: "role", role: "textbox", name: field },
++            fallbacks: [{ by: "placeholder", placeholder: field }],
++            value,
++            optional: true,
++          },
++          `optional step synthesised from prompt: fill "${field}" = ${value}`
++        );
++        continue;
++      }
++    }
++
++    const pick = step.match(quotedPick);
++    if (pick) {
++      const text = pick[1].trim();
++      const key = `pick:${text}`.toLowerCase();
++      if (text.length >= 2 && !seen.has(key) && !already(text)) {
++        seen.add(key);
++        push(
++          {
++            kind: "click",
++            locator: { by: "text", text, exact: false },
++            fallbacks: [{ by: "role", role: "option", name: text }],
++            optional: true,
++          },
++          `optional step synthesised from prompt: select "${text}"`
++        );
++        continue;
++      }
++    }
++
++    const c = step.match(quotedClick);
++    const c2 = c ? null : step.match(quotedClickAfter);
++    if (!c && !c2) continue;
++    const text = (c ? c[2] : c2![1]).trim();
++    if (!text || text.length < 2) continue;
++    if (/^https?:/i.test(text)) continue;
++    const key = `click:${text}`.toLowerCase();
++    if (seen.has(key) || already(text)) continue;
++    seen.add(key);
++
++    const isPage = c ? c[1] === "进入" : /(菜单|导航|进入)/.test(step);
++    push(
++      {
++        kind: "click",
++        locator: isPage
++          ? { by: "role", role: "menuitem", name: text }
++          : { by: "role", role: "button", name: text },
++        fallbacks: isPage
++          ? [{ by: "role", role: "link", name: text }, { by: "text", text, exact: false }]
++          : [{ by: "text", text, exact: false }],
++        optional: true,
++      },
++      `optional step synthesised from prompt: click "${text}"${isPage ? " (menu)" : ""}`
++    );
++  }
++
++  return { added, addedSteps, notes };
++}
++
++export async function compileCaseDraft(
++  options: CompileCaseOptions
++): Promise<CompileCaseDraftResult> {
++  const { eventsPath } = options;
++  const sessionId = path.basename(path.dirname(eventsPath));
++  const extracted = extractFromEvents(eventsPath);
++  const warnings: string[] = [];
++
++  const promptText = options.steps?.join("\n") ?? extracted.prompts.join("\n\n");
++  const steps = options.steps ?? (promptText ? splitSteps(promptText) : []);
++  if (steps.length === 0) warnings.push("no natural-language steps found in the session");
++  if (extracted.actions.length === 0) warnings.push("no replayable browser actions found");
++  if (extracted.actions.some((a) => a.kind === "raw")) {
++    warnings.push("some actions could not be parsed and will fail at runtime");
++  }
++
++  const scriptForAssertions = parseScript(steps);
++  const compiled = options.assertions === "none"
++    ? { assertions: [] as any[], via: "script" as const, notes: ["断言：已禁用（--no-assertions），PASS 仅表示动作全部执行成功"] }
++    : scriptForAssertions.assertions.length > 0
++    ? { assertions: scriptForAssertions.assertions, via: "script" as const, notes: scriptForAssertions.notes.filter(n => n.includes("断言")) }
++    : await compileAssertions({
++    steps,
++    actions: extracted.actions,
++    snapshot: extracted.snapshots[extracted.snapshots.length - 1],
++    provider: options.provider,
++    timeoutMs: options.timeoutMs,
++  });
++  warnings.push(...compiled.notes.filter((n) => n.startsWith("llm: failed")));
++  if (compiled.via === "rules") warnings.push("assertions came from the rule fallback — review them");
++
++  // 方案 B': if the prompt declares an if/else on step results, the branch plan owns
++  // those actions; case.json keeps only the common prefix.
++  // Prompt-as-script (方案 B): when the prompt spells out `动作：` lines, those are
++  // the source of truth. Recordings on this app produce dead `#el-id-…` selectors
++  // for unnamed form inputs, so replaying them silently fills nothing.
++  const script = parseScript(steps);
++  const useScript =
++    options.mode === "script" || (options.mode !== "record" && script.actions.length >= 3);
++
++  const branchPlan = useScript ? null : parseBranchPlan(steps, extracted.agentTexts.join("\n"));
++  let branchNote: string | null = null;
++
++  // Steps the model never turned into an action become soft (optional) clicks, so the
++  // case keeps working if the environment later provides those elements.
++  // Always synthesise: with a branch plan the prompt may still describe steps the
++  // recording never performed (e.g. 进入“问卷填报”), and skipping them left the
++  // replay stuck on the wrong page. They are inserted right before the branches.
++  const synth = useScript
++    ? { added: [] as CompiledAction[], addedSteps: [] as number[], notes: [] as string[] }
++    : synthesizeOptionalActions(steps, extracted.actions);
++  let actions = useScript ? script.actions.slice() : extracted.actions.slice();
++  if (useScript) warnings.push(...script.notes);
++  if (synth.added.length > 0 && !branchPlan) {
++    const isCssFill = (a: CompiledAction) =>
++      a.kind === "fill" && "locator" in a && (a as any).locator?.by === "css";
++    const cssFills = synth.added.filter(isCssFill);
++    const others = synth.added.filter((a) => !isCssFill(a));
++
++    // Form fills belong right before the step that persists them (暂存/提交);
++    // everything else is a missing mid-flow step and goes after the last goto.
++    const saveIdx = actions.findIndex((a) => {
++      const loc: any = (a as any).locator;
++      const n = String(loc?.name ?? loc?.text ?? "");
++      return n === "暂存" || n === "提交";
++    });
++    if (cssFills.length > 0) {
++      if (saveIdx >= 0) actions.splice(saveIdx, 0, ...cssFills);
++      else actions.push(...cssFills);
++    }
++    // Synth steps were never performed by the recording, so they normally go last.
++    // The exception is the click that OPENS the dialog (填报 / 查看 / 创建报表):
++    // every recorded dialog action must come after it, otherwise the fills run
++    // against a closed dialog.
++    const opensDialog = (a: CompiledAction) => {
++      const loc: any = (a as any).locator;
++      const n = String(loc?.name ?? loc?.text ?? "");
++      return a.kind === "click" && /^(填报|查看|创建报表|创建问卷)$/.test(n);
++    };
++    const dialogIdx = actions.findIndex((a) => {
++      const loc: any = (a as any).locator;
++      const sel = String(loc?.selector ?? "");
++      return sel.includes(".el-dialog");
++    });
++    const openers = others.filter(opensDialog);
++    const rest = others.filter((a) => !opensDialog(a));
++    if (openers.length > 0) {
++      if (dialogIdx >= 0) actions.splice(dialogIdx, 0, ...openers);
++      else actions.push(...openers);
++    }
++    if (rest.length > 0) actions.push(...rest);
++    warnings.push(
++      `${synth.added.length} 个步骤在录制中没有对应动作，已补成 optional（找不到会跳过）`
++    );
++  }
++
++  if (branchPlan) {
++    // Names differ between the prompt and DECISION/recording ("导出XML报表" vs
++    // "导出 XML 报表"), so compare them whitespace-insensitively.
++    const norm = (v: string | null): string | null =>
++      v ? v.replace(/\s+/g, "").toLowerCase() : null;
++
++    const allTargets = new Set<string>();
++    for (const t of planTargets(branchPlan)) {
++      const n = norm(t);
++      if (n) allTargets.add(n);
++    }
++
++    const targetOf = (a: CompiledAction): string | null => {
++      const loc: any = (a as any).locator;
++      return norm(loc?.name ?? loc?.text ?? (a as any).url ?? null);
++    };
++
++    // Dismiss-only buttons appear in almost every branch, so they must not be
++    // used to prove "the run reached this branch".
++    const GENERIC_NAMES = new Set(["取消", "关闭", "确定关闭", "closethisdialog"]);
++
++    const nodeTargets = (node: any): Set<string> => {
++      const out = new Set<string>();
++      const walk = (block: any) => {
++        for (const a of block.actions ?? []) {
++          const t = targetOf(a);
++          if (t && !GENERIC_NAMES.has(t)) out.add(t);
++        }
++        for (const n of block.nodes ?? []) walk(n);
++      };
++      walk(node.then);
++      walk(node.else);
++      const cond: any = node.condition?.locator;
++      const c = norm(cond?.name ?? cond?.text ?? null);
++      if (c && !GENERIC_NAMES.has(c)) out.add(c);
++      return out;
++    };
++
++    const ifOf = (node: any) => ({
++      kind: "if" as const,
++      condition: node.condition,
++      then: node.then.actions as CompiledAction[],
++      else: node.else.actions as CompiledAction[],
++    });
++
++    // A branch the recording never reached (the agent stopped early or switched
++    // module) is still kept — the user asked for it in the prompt — but its
++    // actions become optional so the replay skips them instead of waiting out a
++    // full timeout on a button that is not on the page.
++    const optionalize = (node: any) => {
++      const mark = (a: CompiledAction): CompiledAction => ({ ...a, optional: true });
++      const block = (b: any) => ({
++        kind: "if" as const,
++        condition: b.condition,
++        then: b.then.actions.map(mark),
++        else: b.else.actions.map(mark),
++      });
++      return block(node);
++    };
++
++    const out: CompiledAction[] = [];
++    const unanchored: any[] = [];
++    let cursor = 0;
++    let placed = 0;
++
++    for (const node of branchPlan.nodes) {
++      const nt = nodeTargets(node);
++      let anchor = -1;
++      for (let i = cursor; i < actions.length; i++) {
++        const t = targetOf(actions[i]);
++        if (t && nt.has(t)) {
++          anchor = i;
++          break;
++        }
++      }
++      if (anchor < 0) {
++        unanchored.push(node);
++        continue;
++      }
++      for (let i = cursor; i < anchor; i++) {
++        const t = targetOf(actions[i]);
++        out.push(t && allTargets.has(t) ? { ...actions[i], optional: true } : actions[i]);
++      }
++      out.push(ifOf(node));
++      placed++;
++
++      // The recorded run walked ONE of the two blocks. Those actions are now owned
++      // by the `if`, so they must NOT also stay in the linear stream — otherwise a
++      // replay clicks them unconditionally and never takes the other branch
++      // (e.g. always "导出XML报表" even after every 重新打开 is gone).
++      const taken = (block: CompiledAction[]): number => {
++        let k = 0;
++        for (let j = anchor; j < actions.length && k < block.length; j++) {
++          const a = targetOf(actions[j]);
++          const b = targetOf(block[k]);
++          if (a && b && a === b) k++;
++          else break;
++        }
++        return k;
++      };
++      const consumed = Math.max(taken(node.then.actions), taken(node.else.actions));
++      cursor = anchor + Math.max(1, consumed);
++    }
++
++    for (let i = cursor; i < actions.length; i++) {
++      const t = targetOf(actions[i]);
++      out.push(t && allTargets.has(t) ? { ...actions[i], optional: true } : actions[i]);
++    }
++    // Missing intermediate steps from the prompt (menu navigation etc.) go before
++    // the branches that need them.
++    // Keep dismiss actions even when a branch also uses them: after "查看" opens a
++    // dialog, the prompt's own “关闭→确定关闭” steps are what let the run continue.
++    const DISMISS = new Set(["取消", "关闭", "确定关闭", "closethisdialog"]);
++    const extras: { action: CompiledAction; step: number }[] = [];
++    synth.added.forEach((a, i) => {
++      const t = targetOf(a);
++      if (t && allTargets.has(t) && !DISMISS.has(t)) return;
++      extras.push({ action: a, step: synth.addedSteps[i] ?? Number.MAX_SAFE_INTEGER });
++    });
++
++    // One pending list so nodes and synthesised steps interleave purely by their
++    // position in the prompt: Close(5) → 确定关闭(5) → 导出为PDF(7) → 问卷填报(8)
++    // → IF 填报(9) → 报表审批(10).
++    const pending: { step: number; action?: CompiledAction; node?: any }[] = [];
++    for (const e of extras) pending.push({ step: e.step, action: e.action });
++    for (const node of unanchored) {
++      pending.push({ step: (node as any).stepNo ?? Number.MAX_SAFE_INTEGER, node });
++    }
++    pending.sort((x, y) => x.step - y.step);
++
++    for (const item of pending) {
++      let at = out.length;
++      for (let i = 0; i < out.length; i++) {
++        const n: any = out[i];
++        if (n.kind === "if" && typeof n.stepNo === "number" && n.stepNo > item.step) {
++          at = i;
++          break;
++        }
++      }
++      out.splice(at, 0, item.node ? optionalize(item.node) : item.action!);
++    }
++    if (extras.length > 0) {
++      warnings.push(
++        `${extras.length} 个步骤在录制中没有对应动作，已补成 optional（找不到会跳过）`
++      );
++    }
++
++    for (const a of out) if (a.kind === "if") delete (a as any).stepNo;
++    actions = out;
++    branchNote =
++      `检测到分支：已内联 ${placed + unanchored.length} 个 if 块进 case.json` +
++      (unanchored.length > 0
++        ? `（其中 ${unanchored.length} 个录制时没走到，动作已标记 optional，找不到会跳过）`
++        : "");
++    warnings.push(branchNote);
++  }
++
++  if (useScript) {
++    // Script order is authoritative: no dead-id cleanup, no re-ordering.
++    warnings.push("脚本模式：动作完全按提示词顺序生成，未使用录制动作");
++  } else {
++  // ---- final hygiene pass -------------------------------------------------
++  // 1) Element Plus auto ids (#el-id-1234-567) are regenerated on every page load,
++  //    so any action bound to one can never replay. Drop it instead of failing the run.
++  const deadId = (a: CompiledAction): boolean => {
++    if (!("locator" in a)) return false;
++    const loc: any = (a as any).locator;
++    if (loc?.by !== "css") return false;
++    return /#el-id-\d+-\d+/.test(String(loc.selector ?? ""));
++  };
++  // Models sometimes "click" a whole row, a cell, or the dialog title. Those clicks
++  // resolve (so the recording keeps them) but are not actionable on replay.
++  const notActionable = (a: CompiledAction): boolean => {
++    if (a.kind !== "click" || !("locator" in a)) return false;
++    const role = String(((a as any).locator ?? {}).role ?? "");
++    return ["row", "cell", "dialog", "table", "rowgroup"].includes(role);
++  };
++  const beforeDrop = actions.length;
++  actions = actions.filter((a) => !notActionable(a));
++  if (beforeDrop !== actions.length) {
++    warnings.push(`${beforeDrop - actions.length} 个“整行/单元格/弹窗标题”的点击不可回放，已丢弃`);
++  }
++
++  // Element Plus auto ids can often be salvaged instead of dropped:
++  //   fill  #el-id-6333-410                       -> .el-dialog:visible>>input.el-input__inner>>nth=<k>
++  //   click #el-id-6333-422 label:has-text("是")  -> label:has-text("是")
++  // The k-th text input inside the dialog is stable across page loads as long as the
++  // form layout does not change, which beats "not filling at all".
++  let nthFill = 0;
++  let salvaged = 0;
++  {
++    const next: CompiledAction[] = [];
++    for (const a of actions) {
++      const loc: any = "locator" in a ? (a as any).locator : null;
++      const sel = loc?.by === "css" ? String(loc.selector ?? "") : "";
++      const hasDead = /#el-id-\d+-\d+/.test(sel);
++
++      if (hasDead && a.kind === "fill") {
++        next.push({
++          ...(a as any),
++          locator: { by: "css", selector: `.el-dialog:visible>>input.el-input__inner>>nth=${nthFill}` },
++          optional: true,
++        } as CompiledAction);
++        nthFill += 1;
++        salvaged += 1;
++        continue;
++      }
++      if (hasDead && a.kind === "click") {
++        const tail = sel.replace(/^#el-id-\d+-\d+\s*>?>?\s*/, "").trim();
++        if (tail && tail !== sel) {
++          next.push({ ...(a as any), locator: { by: "css", selector: tail }, optional: true } as CompiledAction);
++          salvaged += 1;
++          continue;
++        }
++      }
++      next.push(a);
++    }
++    actions = next;
++  }
++
++  const totalBefore = actions.length;
++  actions = actions.filter((a) => !deadId(a));
++  if (salvaged > 0) {
++    warnings.push(`${salvaged} 个 #el-id 动作已改写成稳定选择器（弹窗内第 k 个输入框 / 去掉 id 前缀）`);
++  }
++  if (totalBefore !== actions.length) {
++    warnings.push(
++      `${totalBefore - actions.length} 个动作绑定的是 Element Plus 自动 id 且无法改写，已丢弃`
++    );
++  }
++
++  // 2) Normalise the tail of the list:
++  //      … dialog opened … → form fills → 暂存/提交
++  const isCssFill = (a: CompiledAction) =>
++    a.kind === "fill" && "locator" in a && (a as any).locator?.by === "css";
++  const nameOf = (a: CompiledAction): string => {
++    const loc: any = (a as any).locator;
++    return String(loc?.name ?? loc?.text ?? "");
++  };
++
++  const cssFills = actions.filter(isCssFill);
++  const rest = actions.filter((a) => !isCssFill(a));
++  const savePos = rest.findIndex((a) => a.kind === "click" && /^(暂存|提交)$/.test(nameOf(a)));
++
++  if (cssFills.length > 0) {
++    if (savePos >= 0) {
++      const [saveAction] = rest.splice(savePos, 1);
++      actions = [...rest, ...cssFills, saveAction];
++    } else {
++      actions = [...rest, ...cssFills];
++    }
++    warnings.push(`表单 fill ${cssFills.length} 个已排到「暂存/提交」之前`);
++  } else if (savePos >= 0 && savePos !== rest.length - 1) {
++    const [saveAction] = rest.splice(savePos, 1);
++    actions = [...rest, saveAction];
++    warnings.push("「暂存/提交」已调整到动作列表最后");
++  } else {
++    actions = rest;
++  }
++  }
++
++  // 表格行/单元格断言只在弹窗打开时成立；用例末步若是「暂存/提交」，弹窗会关闭，
++  // 这类断言必然超时。规则兜底生成的正是这种断言，直接丢掉并说明。
++  let assertions = compiled.assertions as any[];
++  const endsWithSave = actions.some((a) => {
++    const loc: any = (a as any).locator;
++    const n = String(loc?.name ?? loc?.text ?? "");
++    return a.kind === "click" && (n === "暂存" || n === "提交");
++  });
++  if (endsWithSave) {
++    const beforeA = assertions.length;
++    assertions = assertions.filter((x: any) => {
++      const role = String(x?.locator?.role ?? "");
++      return !["cell", "row"].includes(role);
++    });
++    if (beforeA !== assertions.length) {
++      warnings.push(`${beforeA - assertions.length} 条断言依赖表格行/单元格，暂存后必失效，已丢弃`);
++    }
++  }
++
++  const combinedReport = extracted.agentTexts.filter((t) => /TEST\s+(PASSED|FAILED)/i.test(t));
++  const reportText = (combinedReport.length ? combinedReport.join("\n\n") : extracted.finalMessage) || "";
++
++  const { verdict, reason } = deriveVerdict(reportText);
++  const name =
++    options.name ??
++    `case-${sessionId.slice(0, 8)}-${new Date().toISOString().slice(0, 10)}`;
++
++  const caseFile: CaseFile = {
++    schema: "promptwright.case/1",
++    name,
++    createdAt: new Date().toISOString(),
++    source: {
++      sessionId,
++      cwd: extracted.cwd,
++      model: extracted.model,
++      verdict,
++      reason,
++      agentReport: (() => {
++        // Keep everything: per-step PASSED/FAILED lines AND DECISION| records.
++        const joined = extracted.agentTexts.join("\n\n") || extracted.finalMessage || "";
++        return joined ? joined.slice(0, 8000) : undefined;
++      })(),
++    },
++    steps,
++    actions,
++    assertions,
++    compile: {
++      via: compiled.via,
++      at: new Date().toISOString(),
++      // Fold non-browser noise (echo/powershell/find/attach) into one counted
++      // line so the notes stay readable; meaningful notes are kept verbatim.
++      notes: foldedNoteList([
++        ...extracted.notes,
++        ...synth.notes,
++        ...(branchNote ? [branchNote] : []),
++        ...compiled.notes,
++      ]),
++    },
++  };
++
++  return { caseFile, warnings };
++}
++
++/** Compile and persist. */
++export async function compileCase(options: CompileCaseOptions): Promise<CompileCaseResult> {
++  const draft = await compileCaseDraft(options);
++  const dir = writeCase(options.repoRoot, draft.caseFile);
++  return { ...draft, dir };
++}
+diff --git a/packages/core/src/compiler/notes.ts b/packages/core/src/compiler/notes.ts
+new file mode 100644
+index 0000000..95154e5
+--- /dev/null
++++ b/packages/core/src/compiler/notes.ts
+@@ -0,0 +1,83 @@
++/**
++ * Compile-note folding.
++ *
++ * A recorded session contains a lot of commands that are NOT browser actions:
++ * the agent prints its progress with `echo` / `powershell Write-Host`, probes
++ * elements with `playwright-cli find`, and the harness sends `attach` on setup.
++ * Each one used to become its own note, so a single case could end up with
++ * dozens of near-identical lines and the interesting notes got buried.
++ *
++ * `foldNotes` keeps every meaningful note verbatim and collapses the
++ * non-browser noise into one counted line, e.g.
++ *
++ *   skipped 52 non-browser commands (44 powershell, 7 echo, 1 find)
++ *
++ * Notes are never dropped silently: the counter line states how many were
++ * collapsed and from which buckets.
++ */
++
++/** Notes that only say "this command was not a replayable browser action". */
++const NOISE_PREFIXES = [
++  "skipped command without replayable Playwright code:",
++  "skipped non-browser tool:",
++  "skipped (no result recorded):",
++  "skipped attach (session setup)",
++];
++
++export interface FoldedNotes {
++  /** Notes worth reading first — everything that is not pure noise. */
++  key: string[];
++  /** One-line summary of collapsed noise, or undefined when there was none. */
++  noiseSummary?: string;
++}
++
++function isNoise(note: string): boolean {
++  return NOISE_PREFIXES.some((p) => note.startsWith(p));
++}
++
++/** Bucket a noise note by what kind of command it was. */
++function bucketOf(note: string): string {
++  if (note.startsWith("skipped attach")) return "attach";
++  const body = note.includes(": ") ? note.slice(note.indexOf(": ") + 2) : note;
++  const head = body.trim().split(/\s+/)[0] ?? "";
++  if (/^echo$/i.test(head)) return "echo";
++  if (/^powershell(\.exe)?$/i.test(head)) return "powershell";
++  if (/^cmd(\.exe)?$/i.test(head)) return "cmd";
++  if (/^find$/i.test(head)) return "find";
++  if (note.startsWith("skipped non-browser tool:")) return head || "tool";
++  return "other";
++}
++
++export function foldNotes(notes: string[]): FoldedNotes {
++  const key: string[] = [];
++  const buckets = new Map<string, number>();
++  let noise = 0;
++
++  for (const note of notes) {
++    if (isNoise(note)) {
++      noise++;
++      const b = bucketOf(note);
++      buckets.set(b, (buckets.get(b) ?? 0) + 1);
++      continue;
++    }
++    // De-duplicate exact repeats while preserving first-seen order.
++    if (!key.includes(note)) key.push(note);
++  }
++
++  if (!noise) return { key };
++
++  const parts = [...buckets.entries()]
++    .sort((a, b) => b[1] - a[1])
++    .map(([name, n]) => `${n} ${name}`)
++    .join(", ");
++  return {
++    key,
++    noiseSummary: `skipped ${noise} non-browser command${noise === 1 ? "" : "s"} (${parts})`,
++  };
++}
++
++/** Flatten folded notes back into the single array stored in case.json. */
++export function foldedNoteList(notes: string[]): string[] {
++  const { key, noiseSummary } = foldNotes(notes);
++  return noiseSummary ? [...key, noiseSummary] : key;
++}
+diff --git a/packages/core/src/compiler/runner.ts b/packages/core/src/compiler/runner.ts
+new file mode 100644
+index 0000000..d8882cd
+--- /dev/null
++++ b/packages/core/src/compiler/runner.ts
+@@ -0,0 +1,397 @@
++/**
++ * Deterministic case runner.
++ *
++ * Interprets a CaseFile with Playwright and **never calls a model**.
++ * The Playwright module is injected so `@promptwright/core` does not have to
++ * depend on `@playwright/test` at runtime.
++ */
++
++import type {
++  CaseFile,
++  CompiledAction,
++  CompiledAssertion,
++  LocatorSpec,
++  RunResult,
++  RunStepResult,
++} from "./types.js";
++
++export interface PlaywrightModule {
++  chromium: any;
++  expect: any;
++}
++
++export interface RunCaseOptions {
++  headless?: boolean;
++  /** Use the locally installed Chrome instead of Playwright's bundled build. */
++  channel?: string;
++  timeoutMs?: number;
++  slowMo?: number;
++  /** Extra pause after every action/assertion, in ms (for watching). */
++  stepDelayMs?: number;
++  /** Leave the browser open after the run (the caller is responsible for closing it). */
++  keepOpen?: boolean;
++  /** Skip actions whose target is missing instead of failing the whole case. */
++  skipMissing?: boolean;
++  /** Timeout (ms) used for `optional` actions before giving up. Defaults to `timeoutMs` (20s). */
++  optionalTimeoutMs?: number;
++  /** Handed the launched browser so a caller can keep it / close it later. */
++  onBrowser?: (browser: any) => void;
++  /** Called after each action/assertion so callers can stream progress. */
++  onStep?: (result: RunStepResult) => void;
++}
++
++export function locatorForSpec(page: any, spec: LocatorSpec): any {
++  const loc = locatorBase(page, spec);
++  return spec.nth === undefined ? loc : loc.nth(spec.nth);
++}
++
++function locatorBase(page: any, spec: LocatorSpec): any {
++  switch (spec.by) {
++    case "role":
++      return spec.name
++        ? page.getByRole(spec.role, { name: spec.name })
++        : page.getByRole(spec.role);
++    case "text":
++      if (spec.regex) return page.getByText(new RegExp(spec.text));
++      return spec.exact
++        ? page.getByText(spec.text, { exact: true })
++        : page.getByText(spec.text);
++    case "label":
++      return page.getByLabel(spec.label);
++    case "placeholder":
++      return page.getByPlaceholder(spec.placeholder);
++    case "css":
++      return page.locator(spec.selector);
++    default:
++      throw new Error(`unsupported locator: ${JSON.stringify(spec)}`);
++  }
++}
++
++function describe(spec: LocatorSpec): string {
++  switch (spec.by) {
++    case "role":
++      return `role=${spec.role}${spec.name ? ` name="${spec.name}"` : ""}`;
++    case "text":
++      return `text=${spec.regex ? `/${spec.text}/` : `"${spec.text}"`}`;
++    case "label":
++      return `label="${spec.label}"`;
++    case "placeholder":
++      return `placeholder="${spec.placeholder}"`;
++    case "css":
++      return `css=${spec.selector}`;
++  }
++}
++
++/**
++ * Try the primary locator, then each fallback, returning the first that works.
++ * Keeps a case resilient when the page exposes the same control differently
++ * (button vs menu item vs plain text).
++ */
++async function withFallbacks<T>(
++  page: any,
++  action: CompiledAction,
++  timeoutMs: number,
++  fn: (loc: any) => Promise<T>
++): Promise<T> {
++  const specs: LocatorSpec[] = [
++    (action as any).locator,
++    ...(((action as any).fallbacks as LocatorSpec[] | undefined) ?? []),
++  ].filter(Boolean) as LocatorSpec[];
++
++  // Share the step's budget across candidates so N fallbacks don't multiply the wait.
++  const perAttempt = Math.max(1500, Math.floor(timeoutMs / Math.max(1, specs.length)));
++
++  let lastError: unknown;
++  page.setDefaultTimeout(perAttempt);
++  try {
++    for (const spec of specs) {
++      try {
++        const resolved = locatorForSpec(page, spec);
++        // Row buttons repeat once per table row (查看 / 编辑 / 删除 / 填报 …).
++        // A locator matching several elements makes Playwright throw a strict-mode
++        // violation, which used to abort the step ("卡住"). Actions act on the first
++        // match; assertions keep the full locator so toHaveCount still works.
++        let target = resolved;
++        try {
++          if ((await resolved.count()) > 1) target = resolved.first();
++        } catch {
++          // count() is best-effort; fall through with the original locator.
++        }
++        return await fn(target);
++      } catch (err) {
++        lastError = err;
++      }
++    }
++  } finally {
++    page.setDefaultTimeout(timeoutMs);
++  }
++  throw lastError instanceof Error ? lastError : new Error(String(lastError));
++}
++
++function describeAction(a: CompiledAction): string {
++  switch (a.kind) {
++    case "goto":
++      return `goto ${a.url}`;
++    case "toggle":
++      return `toggle ${describe(a.locator)}`;
++    case "if":
++      return `if ${describe(a.condition.locator)}`;
++    case "raw":
++      return `raw: ${a.command}`;
++    default:
++      return `${a.kind} ${describe(a.locator)}`;
++  }
++}
++
++function describeAssertion(a: CompiledAssertion): string {
++  switch (a.kind) {
++    case "toHaveText":
++      return `toHaveText(${describe(a.locator)}) == "${a.expected}"`;
++    case "toContainText":
++      return `toContainText(${describe(a.locator)}) ~ "${a.expected}"`;
++    case "toHaveCount":
++      return `toHaveCount(${describe(a.locator)}) == ${a.expected}`;
++    case "toBeVisible":
++      return `toBeVisible(${describe(a.locator)})`;
++    case "toBeHidden":
++      return `toBeHidden(${describe(a.locator)})`;
++  }
++}
++
++export async function runCase(
++  caseFile: CaseFile,
++  pw: PlaywrightModule,
++  options: RunCaseOptions = {}
++): Promise<RunResult> {
++  const timeout = options.timeoutMs ?? 20000;
++  const results: RunStepResult[] = [];
++  const started = Date.now();
++
++  const record = (r: RunStepResult) => {
++    results.push(r);
++    options.onStep?.(r);
++  };
++
++  let browser: any;
++  let skipped = 0;
++  try {
++    const launch: Record<string, any> = { headless: options.headless !== false };
++    if (options.channel) launch.channel = options.channel;
++    if (options.slowMo) launch.slowMo = options.slowMo;
++
++    try {
++      browser = await pw.chromium.launch(launch);
++    } catch (err) {
++      if (!options.channel) throw err;
++      // Channel unavailable (no system Chrome) — fall back to the bundled build.
++      delete launch.channel;
++      browser = await pw.chromium.launch(launch);
++    }
++
++    const context = await browser.newContext();
++    const page = await context.newPage();
++    page.setDefaultTimeout(timeout);
++    options.onBrowser?.(browser);
++
++    /**
++     * Let in-flight XHRs finish before the next step.
++     *
++     * Without this, pages that auto-load a list on mount can race the action:
++     * a slow "load everything" response lands after the filtered one and
++     * overwrites the table (observed on the clss-report app -> 19 rows instead of 0).
++     */
++    const settle = async (ms = 5000) => {
++      try {
++        await page.waitForLoadState("networkidle", { timeout: ms });
++      } catch {
++        /* polling pages never go idle — proceed anyway */
++      }
++    };
++
++    let stepNo = 0;
++
++    const executeActions = async (actions: CompiledAction[]): Promise<void> => {
++      for (const action of actions) {
++        const index = ++stepNo;
++        const t0 = Date.now();
++        const isOptional = action.optional === true;
++
++        // --- conditional block (方案 A): probe, then run exactly one branch ---
++        if (action.kind === "if") {
++          let visible = false;
++          const cond = action.condition;
++          page.setDefaultTimeout(cond.timeoutMs ?? 3000);
++          try {
++            visible = (await locatorForSpec(page, cond.locator).count()) > 0;
++          } catch {
++            visible = false;
++          } finally {
++            page.setDefaultTimeout(timeout);
++          }
++          record({
++            index,
++            label: `if ${describe(cond.locator)} -> ${visible ? "then" : "else"}`,
++            ok: true,
++            durationMs: Date.now() - t0,
++          });
++          await executeActions(visible ? action.then : action.else);
++          continue;
++        }
++
++        // Optional steps are "try it, skip if absent". Waiting the full step timeout
++        // (20s) for something that isn't there makes a branchy case feel stuck, so
++        // the default optional budget is capped at 5s.
++        const budget = isOptional
++          ? options.optionalTimeoutMs ?? Math.min(timeout, 2000)
++          : timeout;
++        if (isOptional) page.setDefaultTimeout(budget);
++        try {
++          switch (action.kind) {
++            case "goto":
++              await page.goto(action.url, { waitUntil: "domcontentloaded" });
++              await settle();
++              break;
++            case "fill":
++              await withFallbacks(page, action, budget, (loc) => loc.fill(action.value));
++              break;
++            case "click":
++              await withFallbacks(page, action, budget, (loc) => loc.click());
++              await settle();
++              break;
++            case "press":
++              await withFallbacks(page, action, budget, (loc) => loc.press(action.key));
++              break;
++            case "selectOption":
++              await withFallbacks(page, action, budget, (loc) => loc.selectOption(action.value));
++              break;
++            case "check":
++              await withFallbacks(page, action, budget, (loc) => loc.check());
++              break;
++            case "toggle": {
++              const loc = locatorForSpec(page, action.locator);
++              const readState = async (): Promise<string> => {
++                const aria = await loc.getAttribute("aria-checked").catch(() => null);
++                if (aria !== null && aria !== undefined) return aria;
++                const cls = (await loc.getAttribute("class").catch(() => "")) || "";
++                if (/is-checked/.test(cls)) return "true";
++                if (/el-switch/.test(cls)) return "false";
++                return String(await loc.isChecked().catch(() => null));
++              };
++              const before = await readState();
++              await loc.click();
++              await page.waitForTimeout(400);
++              const after = await readState();
++              if (before === after) {
++                throw new Error(`toggle did not change state (still "${after}")`);
++              }
++              break;
++            }
++            case "raw":
++              throw new Error(`unparsed action cannot be replayed: ${action.command}`);
++          }
++          record({
++            index,
++            label: `action: ${describeAction(action)}`,
++            ok: true,
++            durationMs: Date.now() - t0,
++          });
++          if (options.stepDelayMs) await page.waitForTimeout(options.stepDelayMs);
++        } catch (err) {
++          const detail = err instanceof Error ? err.message.split("\n").slice(0, 4).join("\n") : String(err);
++          if (isOptional || options.skipMissing) {
++            skipped++;
++            record({
++              index,
++              label: `action: ${describeAction(action)}${isOptional ? "  [optional]" : ""}  [SKIPPED]`,
++              ok: true,
++              detail,
++              durationMs: Date.now() - t0,
++            });
++            continue;
++          }
++          record({
++            index,
++            label: `action: ${describeAction(action)}`,
++            ok: false,
++            detail,
++            durationMs: Date.now() - t0,
++          });
++          throw new Error(`action failed at step ${index}`);
++        } finally {
++          if (isOptional) page.setDefaultTimeout(timeout);
++        }
++      }
++    };
++
++    try {
++      await executeActions(caseFile.actions);
++    } catch (err) {
++      return {
++        name: caseFile.name,
++        passed: false,
++        steps: results,
++        durationMs: Date.now() - started,
++        error: err instanceof Error ? err.message : String(err),
++      };
++    }
++
++    for (let i = 0; i < caseFile.assertions.length; i++) {
++      const assertion = caseFile.assertions[i];
++      const t0 = Date.now();
++      const loc = locatorForSpec(page, assertion.locator);
++      try {
++        switch (assertion.kind) {
++          case "toBeVisible":
++            await pw.expect(loc).toBeVisible({ timeout: assertion.timeoutMs ?? timeout });
++            break;
++          case "toBeHidden":
++            await pw.expect(loc).toBeHidden({ timeout: assertion.timeoutMs ?? timeout });
++            break;
++          case "toHaveText":
++            await pw.expect(loc).toHaveText(assertion.expected, {
++              timeout,
++              useInnerText: true,
++            });
++            break;
++          case "toContainText":
++            await pw.expect(loc).toContainText(assertion.expected, { timeout });
++            break;
++          case "toHaveCount":
++            await pw.expect(loc).toHaveCount(assertion.expected, { timeout });
++            break;
++        }
++        record({
++          index: ++stepNo,
++          label: `assert: ${describeAssertion(assertion)}`,
++          ok: true,
++          durationMs: Date.now() - t0,
++        });
++      } catch (err) {
++        record({
++          index: ++stepNo,
++          label: `assert: ${describeAssertion(assertion)}`,
++          ok: false,
++          detail: err instanceof Error ? err.message.split("\n").slice(0, 6).join("\n") : String(err),
++          durationMs: Date.now() - t0,
++        });
++        return {
++          name: caseFile.name,
++          passed: false,
++          steps: results,
++          durationMs: Date.now() - started,
++          error: `assertion failed at #${i + 1}`,
++        };
++      }
++    }
++
++    return {
++      name: caseFile.name,
++      passed: true,
++      steps: results,
++      durationMs: Date.now() - started,
++      skipped,
++    };
++  } finally {
++    if (browser && !options.keepOpen) await browser.close().catch(() => undefined);
++  }
++}
+diff --git a/packages/core/src/compiler/script.ts b/packages/core/src/compiler/script.ts
+new file mode 100644
+index 0000000..39ab549
+--- /dev/null
++++ b/packages/core/src/compiler/script.ts
+@@ -0,0 +1,159 @@
++/**
++ * Prompt-as-script compiler (方案 B).
++ *
++ * Instead of replaying whatever the model happened to click, the prompt itself
++ * declares the actions:
++ *
++ *   动作：goto http://localhost:10020/clss-report
++ *   动作：click role=menuitem[name="问卷填报"]
++ *   动作：click css=.el-switch__core
++ *   动作：fill css=.el-dialog:visible>>.el-table__body>>tr:nth-child(1)>>input.el-input__inner 1
++ *   动作：click role=button[name="暂存"]
++ *
++ * Why: form inputs on this app carry no accessible name, so a recorded
++ * `fill <ref>` compiles to Element Plus' auto-generated `#el-id-…` selector,
++ * which is regenerated on every page load and therefore never matches again.
++ * Declaring the selectors up front makes the case deterministic and reviewable.
++ *
++ * Selector tokens must contain **no spaces** (the CLI's argv is split on
++ * whitespace). Use Playwright's `>>` chain for descendants:
++ *   .el-dialog:visible>>.el-table__body>>tr:nth-child(1)>>input.el-input__inner
++ */
++
++import type { CompiledAction, CompiledAssertion, LocatorSpec } from "./types.js";
++
++export interface ScriptParseResult {
++  actions: CompiledAction[];
++  assertions: CompiledAssertion[];
++  notes: string[];
++}
++
++const VERB_RE = /^(goto|click|fill)\s+([\s\S]+)$/i;
++
++function stripQuotes(value: string): string {
++  return value.replace(/^["'“”‘’]/, "").replace(/["'“”‘’]$/, "").trim();
++}
++
++/** `role=button[name="查看"]` | `text=查看` | `css=.x>>y` | `.x>>y` */
++export function parseSelectorToken(token: string): LocatorSpec | null {
++  const t = stripQuotes(token.trim());
++  if (!t) return null;
++
++  const role = t.match(/^role=([a-zA-Z]+)(?:\[name=(.+)\])?$/);
++  if (role) {
++    const name = role[2] ? stripQuotes(role[2]) : "";
++    return name
++      ? { by: "role", role: role[1] as any, name }
++      : ({ by: "role", role: role[1] } as LocatorSpec);
++  }
++
++  const text = t.match(/^text=(.+)$/);
++  if (text) return { by: "text", text: stripQuotes(text[1]), exact: false };
++
++  const ph = t.match(/^placeholder=(.+)$/);
++  if (ph) return { by: "placeholder", placeholder: stripQuotes(ph[1]) };
++
++  const label = t.match(/^label=(.+)$/);
++  if (label) return { by: "label", label: stripQuotes(label[1]) };
++
++  const css = t.replace(/^css=/, "");
++  if (css.includes(">>") || /^[.#[:(]/.test(css)) return { by: "css", selector: css };
++  return null;
++}
++
++function withFallbacks(spec: LocatorSpec): LocatorSpec[] | undefined {
++  if (spec.by === "role" && spec.name) {
++    return [{ by: "text", text: spec.name, exact: false }];
++  }
++  return undefined;
++}
++
++/**
++ * Parse every `动作：…` line, in document order. Lines that don't start with a
++ * known verb are ignored, so prose in the prompt is harmless.
++ */
++export function parseScript(steps: string[]): ScriptParseResult {
++  const actions: CompiledAction[] = [];
++  const assertions: CompiledAssertion[] = [];
++  const notes: string[] = [];
++
++  for (const raw of steps ?? []) {
++    const line = raw.trim();
++
++    // 断言：visible <selector>  |  断言：count <selector> = 3  |  断言：text <selector> = 值
++    const a = line.match(/断言\s*[：:]\s*(visible|count|text)\s+([^\s]+)(?:\s*=\s*([\s\S]+))?$/i);
++    if (a) {
++      const spec = parseSelectorToken(a[2]);
++      if (!spec) {
++        notes.push(`script: 断言选择器无法识别：${a[2].slice(0, 50)}`);
++        continue;
++      }
++      const kind = a[1].toLowerCase();
++      if (kind === "visible") assertions.push({ kind: "toBeVisible", locator: spec } as any);
++      else if (kind === "count")
++        assertions.push({ kind: "toHaveCount", locator: spec, expected: Number(a[3] ?? 0) } as any);
++      else assertions.push({ kind: "toContainText", locator: spec, expected: (a[3] ?? "").trim() } as any);
++      continue;
++    }
++
++    const m = line.match(/动作\s*[：:]\s*([\s\S]+)$/);
++    if (!m) continue;
++
++    let body = m[1].trim();
++    let optional = false;
++    if (/^(try|可选)\s+/i.test(body)) {
++      optional = true;
++      body = body.replace(/^(try|可选)\s+/i, "");
++    }
++
++    const v = body.match(VERB_RE);
++    if (!v) continue;
++    const verb = v[1].toLowerCase();
++    const rest = v[2].trim();
++
++    if (verb === "goto") {
++      const url = rest.match(/https?:\/\/\S+/);
++      if (url) actions.push({ kind: "goto", url: url[0] });
++      else notes.push(`script: goto 缺少 URL：${rest.slice(0, 40)}`);
++      continue;
++    }
++
++    if (verb === "click") {
++      const spec = parseSelectorToken(rest);
++      if (!spec) {
++        notes.push(`script: 无法识别的选择器（可能含空格）：${rest.slice(0, 60)}`);
++        continue;
++      }
++      const action: CompiledAction = { kind: "click", locator: spec };
++      const fb = withFallbacks(spec);
++      if (fb) (action as any).fallbacks = fb;
++      if (optional) (action as any).optional = true;
++      actions.push(action);
++      continue;
++    }
++
++    // fill <selector> <value…>  —— selector must be a single, space-free token
++    const space = rest.search(/\s/);
++    if (space < 0) {
++      notes.push(`script: fill 缺少值：${rest.slice(0, 60)}`);
++      continue;
++    }
++    const selectorToken = rest.slice(0, space);
++    const value = rest.slice(space + 1).trim();
++    const spec = parseSelectorToken(selectorToken);
++    if (!spec) {
++      notes.push(`script: fill 选择器无法识别（可能含空格）：${selectorToken.slice(0, 60)}`);
++      continue;
++    }
++    const action: CompiledAction = { kind: "fill", locator: spec, value };
++    const fb = withFallbacks(spec);
++    if (fb) (action as any).fallbacks = fb;
++    if (optional) (action as any).optional = true;
++    actions.push(action);
++  }
++
++  if (actions.length > 0 || assertions.length > 0) {
++    notes.unshift(`脚本模式：从提示词直接生成 ${actions.length} 个动作 + ${assertions.length} 条断言`);
++  }
++  return { actions, assertions, notes };
++}
+diff --git a/packages/core/src/compiler/store.ts b/packages/core/src/compiler/store.ts
+new file mode 100644
+index 0000000..2f5e42a
+--- /dev/null
++++ b/packages/core/src/compiler/store.ts
+@@ -0,0 +1,179 @@
++/**
++ * Case persistence: `cases/<name>/case.json` + a human-readable `README.md`.
++ */
++
++import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
++import { foldNotes } from "./notes.js";
++
++import path from "path";
++import type { CaseFile } from "./types.js";
++
++export function casesRoot(repoRoot: string): string {
++  return path.join(repoRoot, "cases");
++}
++
++export function caseDir(repoRoot: string, name: string): string {
++  return path.join(casesRoot(repoRoot), name);
++}
++
++function locatorText(spec: any): string {
++  switch (spec.by) {
++    case "role":
++      return `role=${spec.role}${spec.name ? ` name="${spec.name}"` : ""}`;
++    case "text":
++      return `text=${spec.regex ? `/${spec.text}/` : `"${spec.text}"`}`;
++    case "label":
++      return `label="${spec.label}"`;
++    case "placeholder":
++      return `placeholder="${spec.placeholder}"`;
++    case "css":
++      return `css=${spec.selector}`;
++    default:
++      return JSON.stringify(spec);
++  }
++}
++
++function renderReadme(c: CaseFile): string {
++  const lines: string[] = [];
++  lines.push(`# Case: ${c.name}`);
++  lines.push("");
++  lines.push(`- 来源会话：\`${c.source.sessionId}\``);
++  if (c.source.model) lines.push(`- 录制时模型：\`${c.source.model}\``);
++  if (c.source.verdict) lines.push(`- 录制时结论：**${c.source.verdict}**`);
++  if (c.source.reason) lines.push(`- 原因：${c.source.reason}`);
++  lines.push(`- 编译方式：${c.compile.via === "llm" ? "模型一次性编译" : "规则回退"}`);
++  lines.push(`- 编译时间：${c.compile.at}`);
++  lines.push("");
++  lines.push("## 原始自然语言步骤");
++  lines.push("");
++  c.steps.forEach((s, i) => lines.push(`${i + 1}. ${s}`));
++  lines.push("");
++  lines.push("## 编译后的动作（无 LLM 重放）");
++  lines.push("");
++  c.actions.forEach((a, i) => {
++    if (a.kind === "goto") lines.push(`${i + 1}. \`goto ${a.url}\``);
++    else if (a.kind === "raw") lines.push(`${i + 1}. ⚠ 未解析：\`${a.command}\``);
++    else if (a.kind === "if")
++      lines.push(
++        `${i + 1}. \`if ${locatorText(a.condition.locator)}\` → then(${a.then.length}) / else(${a.else.length})`
++      );
++    else if ("value" in a && a.value !== undefined)
++      lines.push(`${i + 1}. \`${a.kind} ${locatorText(a.locator)} value="${a.value}"\``);
++    else lines.push(`${i + 1}. \`${a.kind} ${locatorText(a.locator)}\``);
++  });
++  lines.push("");
++  lines.push("## 断言");
++  lines.push("");
++  c.assertions.forEach((a, i) => {
++    if (a.kind === "toHaveText")
++      lines.push(`${i + 1}. \`${locatorText(a.locator)}\` 文本 == \`${a.expected}\``);
++    else if (a.kind === "toContainText")
++      lines.push(`${i + 1}. \`${locatorText(a.locator)}\` 包含 \`${a.expected}\``);
++    else if (a.kind === "toHaveCount")
++      lines.push(`${i + 1}. \`${locatorText(a.locator)}\` 数量 == ${a.expected}`);
++    else lines.push(`${i + 1}. \`${locatorText(a.locator)}\` 可见`);
++  });
++  if (c.source.agentReport) {
++    lines.push("");
++    lines.push("## 录制时 agent 的报告");
++    lines.push("");
++    lines.push("```text");
++    lines.push(c.source.agentReport.trim());
++    lines.push("```");
++  }
++  if (c.compile.notes.length) {
++    // Old cases still carry one note per skipped command; fold at render time
++    // so the useful notes come first and the noise is a single counted line.
++    const { key, noiseSummary } = foldNotes(c.compile.notes);
++    lines.push("");
++    lines.push("## 编译备注");
++    lines.push("");
++    key.forEach((n) => lines.push(`- ${n}`));
++    if (noiseSummary) lines.push(`- <sub>${noiseSummary}</sub>`);
++    if (!key.length && !noiseSummary) lines.push("- （无）");
++  }
++  lines.push("");
++  lines.push("## 运行");
++  lines.push("");
++  lines.push("```bash");
++  lines.push(`pnpm case:run ${c.name}`);
++  lines.push("```");
++  lines.push("");
++  lines.push(`Windows 双击启动：\`${c.name}_start.cmd\`（带 --headed --slow-mo 600 --step-delay 1500 --keep-open）`);
++  lines.push("");
++  return lines.join("\n");
++}
++
++/**
++ * Windows launcher written next to every saved case:
++ *   <caseName>_start.cmd  ->  runs this case headed + slow + keep-open.
++ * Uses CRLF (cmd.exe) and chcp 65001 so Chinese output renders correctly.
++ */
++export function renderStartCmd(repoRoot: string, name: string): string {
++  // cmd.exe wants backslashes; repoRoot may arrive with forward slashes.
++  const winRoot = repoRoot.replace(/\//g, "\\");
++  return [
++    "@echo off",
++    "chcp 65001 >nul",
++    `cd /d ${winRoot}`,
++    `pnpm case:run ${name} --headed --slow-mo 600 --step-delay 1500 --keep-open`,
++    "pause",
++  ].join("\r\n") + "\r\n";
++}
++
++export function writeStartCmd(repoRoot: string, name: string): string {
++  const dir = caseDir(repoRoot, name);
++  mkdirSync(dir, { recursive: true });
++  const file = path.join(dir, `${name}_start.cmd`);
++  const hasBranches = existsSync(path.join(dir, "branches.json"));
++  writeFileSync(
++    file,
++    hasBranches
++      ? renderBranchStartCmd(repoRoot, name)
++      : renderStartCmd(repoRoot, name),
++    "utf-8"
++  );
++  return file;
++}
++
++/** Launcher used when the case has a branches.json (方案 B'). */
++export function renderBranchStartCmd(repoRoot: string, name: string): string {
++  const winRoot = repoRoot.replace(/\//g, "\\");
++  return [
++    "@echo off",
++    "chcp 65001 >nul",
++    `cd /d ${winRoot}`,
++    `pnpm case:run-branch ${name} --headed --slow-mo 600 --step-delay 1500 --keep-open`,
++    "pause",
++  ].join("\r\n") + "\r\n";
++}
++
++export function writeCase(repoRoot: string, caseFile: CaseFile): string {
++  const dir = caseDir(repoRoot, caseFile.name);
++  mkdirSync(dir, { recursive: true });
++
++  // 方案 A: branches are inlined into case.json, so no sibling plan file is written.
++  // Remove a stale plan from an earlier (B') compile so the launcher can't pick it.
++  const branchFile = path.join(dir, "branches.json");
++  if (existsSync(branchFile)) rmSync(branchFile, { force: true });
++  writeFileSync(path.join(dir, "case.json"), JSON.stringify(caseFile, null, 2) + "\n", "utf-8");
++  writeFileSync(path.join(dir, "README.md"), renderReadme(caseFile), "utf-8");
++  // Launcher so the case can be re-run by double-clicking in Explorer.
++  writeStartCmd(repoRoot, caseFile.name);
++  return dir;
++}
++
++export function readCase(repoRoot: string, name: string): CaseFile {
++  const file = path.join(caseDir(repoRoot, name), "case.json");
++  if (!existsSync(file)) throw new Error(`case not found: ${name} (${file})`);
++  return JSON.parse(readFileSync(file, "utf-8")) as CaseFile;
++}
++
++export function listCases(repoRoot: string): string[] {
++  const root = casesRoot(repoRoot);
++  if (!existsSync(root)) return [];
++  return readdirSync(root, { withFileTypes: true })
++    .filter((e) => e.isDirectory() && existsSync(path.join(root, e.name, "case.json")))
++    .map((e) => e.name)
++    .sort();
++}
+diff --git a/packages/core/src/compiler/types.ts b/packages/core/src/compiler/types.ts
+new file mode 100644
+index 0000000..48151a5
+--- /dev/null
++++ b/packages/core/src/compiler/types.ts
+@@ -0,0 +1,103 @@
++/**
++ * Compiled case types.
++ *
++ * A "case" is the deterministic, LLM-free form of one agent run:
++ *  - `actions`   — concrete Playwright steps extracted from the recorded run
++ *  - `assertions`— checks compiled once from the natural-language steps
++ *
++ * Once written to disk, running a case needs no model at all.
++ */
++
++export type LocatorSpec = (
++  | { by: "role"; role: string; name?: string }
++  | { by: "text"; text: string; exact?: boolean; regex?: boolean }
++  | { by: "label"; label: string }
++  | { by: "placeholder"; placeholder: string }
++  | { by: "css"; selector: string }
++) & {
++  /** Optional index for locators that legitimately match several nodes. */
++  nth?: number;
++};
++
++export type CompiledAction = (
++  | { kind: "goto"; url: string }
++  | { kind: "fill"; locator: LocatorSpec; value: string }
++  | { kind: "click"; locator: LocatorSpec }
++  | { kind: "press"; locator: LocatorSpec; key: string }
++  | { kind: "selectOption"; locator: LocatorSpec; value: string }
++  | { kind: "check"; locator: LocatorSpec }
++  /** Flip a switch/toggle and REQUIRE the state to change (works in both directions). */
++  | { kind: "toggle"; locator: LocatorSpec }
++  /**
++   * Conditional block (方案 A): probe the condition on the live page, then run
++   * exactly one of the two branches. Blocks nest, so if/else inside if works.
++   */
++  | {
++      kind: "if";
++      condition: { locator: LocatorSpec; timeoutMs?: number };
++      then: CompiledAction[];
++      else: CompiledAction[];
++    }
++  | { kind: "raw"; note: string; command: string }
++) & {
++  /**
++   * Soft step: if the target is missing, give up quickly and continue instead of
++   * failing the whole case. Used to replay steps that may not exist yet in the
++   * environment (e.g. a menu added later).
++   */
++  optional?: boolean;
++  /** Alternative locators tried in order when the primary one fails. */
++  fallbacks?: LocatorSpec[];
++};
++
++export type CompiledAssertion =
++  | { kind: "toBeVisible"; locator: LocatorSpec; timeoutMs?: number }
++  | { kind: "toBeHidden"; locator: LocatorSpec; timeoutMs?: number }
++  | { kind: "toHaveText"; locator: LocatorSpec; expected: string; exact?: boolean }
++  | { kind: "toContainText"; locator: LocatorSpec; expected: string }
++  | { kind: "toHaveCount"; locator: LocatorSpec; expected: number };
++
++export interface CaseSource {
++  sessionId: string;
++  cwd?: string;
++  model?: string;
++  /** Verdict the agent produced during the recorded run, e.g. "TEST FAILED". */
++  verdict?: string;
++  /** One-line reason the agent gave. */
++  reason?: string;
++  /** Full final report the agent produced during the recorded run (per-step PASSED/FAILED etc). */
++  agentReport?: string;
++}
++
++export interface CaseFile {
++  schema: "promptwright.case/1";
++  name: string;
++  createdAt: string;
++  source: CaseSource;
++  /** Original natural-language steps, kept verbatim for reference. */
++  steps: string[];
++  actions: CompiledAction[];
++  assertions: CompiledAssertion[];
++  compile: {
++    via: "llm" | "rules" | "script";
++    at: string;
++    notes: string[];
++  };
++}
++
++export interface RunStepResult {
++  index: number;
++  label: string;
++  ok: boolean;
++  detail?: string;
++  durationMs: number;
++}
++
++export interface RunResult {
++  name: string;
++  passed: boolean;
++  steps: RunStepResult[];
++  durationMs: number;
++  skipped?: number;
++  error?: string;
++}
+diff --git a/packages/core/src/index.ts b/packages/core/src/index.ts
+index 42d58d8..1fe0432 100644
+--- a/packages/core/src/index.ts
++++ b/packages/core/src/index.ts
+@@ -1,6 +1,9 @@
+ // Main exports
+ export { JarvisClient } from "./client.js";
+ 
++// Deterministic case compiler (recorded run -> LLM-free replay)
++export * from "./compiler/index.js";
++
+ // Type exports
+ export type {
+   JarvisEvent,
+@@ -11,7 +14,7 @@ export type {
+ export {
+   APP_NAME,
+   DEFAULT_CONFIG, getConfig, getConfigPath, initConfig, loadConfig, resetConfig, saveConfig,
+-  resolveProviderConfig, toSDKProviderConfig,
++  resolveProviderConfig, startContentNormalizer, stopContentNormalizer, toSDKProviderConfig,
+ } from "./config/index.js";
+ export type {
+   AgentConfigOverride,
+diff --git a/packages/desktop/src/main/index.ts b/packages/desktop/src/main/index.ts
+index 59e6d78..35c8729 100644
+--- a/packages/desktop/src/main/index.ts
++++ b/packages/desktop/src/main/index.ts
+@@ -25,11 +25,16 @@ import {
+     saveConfig,
+     ScreencastRecorder,
+     writePlaywrightCLIConfig,
++    // Deterministic case compiler
++    compileCaseDraft,
++    writeCase as writeCaseFile,
++    listCases,
++    readCase,
+ } from "@promptwright/core";
+ 
+ import { app, BrowserWindow, dialog, ipcMain, nativeImage } from "electron";
+-import { execFileSync, spawnSync } from "child_process";
+-import { existsSync, readdirSync } from "fs";
++import { execFileSync, spawn, spawnSync } from "child_process";
++import { existsSync, readdirSync, statSync } from "fs";
+ import fs from "fs/promises";
+ import path from "path";
+ import { fileURLToPath } from "url";
+@@ -2502,3 +2507,126 @@ IMPORTANT:
+     throw new Error(`Failed to refine Gherkin: ${error instanceof Error ? error.message : String(error)}`);
+   }
+ });
++
++/* ------------------------------------------------------------------ */
++/* Deterministic cases (compile once -> replay without a model)        */
++/* ------------------------------------------------------------------ */
++
++function resolveRepoRoot(): string {
++  const candidates = [
++    path.resolve(process.cwd(), "..", ".."),
++    path.resolve(app.getAppPath(), "..", "..", ".."),
++  ];
++  for (const c of candidates) {
++    if (existsSync(path.join(c, "packages", "core", "scripts", "case-run.mjs"))) return c;
++  }
++  return candidates[0];
++}
++
++interface SessionDirInfo {
++  id: string;
++  events: string;
++  mtime: number;
++}
++
++function listSessionDirs(): SessionDirInfo[] {
++  const root = path.join(app.getPath("home"), ".copilot", "session-state");
++  if (!existsSync(root)) return [];
++  return readdirSync(root, { withFileTypes: true })
++    .filter((e) => e.isDirectory())
++    .map((e) => {
++      const events = path.join(root, e.name, "events.jsonl");
++      let mtime = 0;
++      try {
++        mtime = statSync(events).mtimeMs;
++      } catch {
++        /* missing */
++      }
++      return { id: e.name, events, mtime };
++    })
++    .filter((s) => existsSync(s.events))
++    .sort((a, b) => b.mtime - a.mtime);
++}
++
++function resolveSessionEvents(wanted?: string): string {
++  const all = listSessionDirs();
++  if (all.length === 0) throw new Error("no recorded sessions found (.copilot/session-state is empty)");
++  if (!wanted || wanted === "latest") return all[0].events;
++  const matches = all.filter((s) => s.id === wanted || s.id.startsWith(wanted));
++  if (matches.length === 0) throw new Error(`no session matching "${wanted}"`);
++  if (matches.length > 1)
++    throw new Error(
++      `ambiguous session "${wanted}": ${matches.map((m) => m.id.slice(0, 8)).join(", ")}`
++    );
++  return matches[0].events;
++}
++
++ipcMain.handle("cases:list", async () => {
++  return listCases(resolveRepoRoot());
++});
++
++ipcMain.handle("cases:read", async (_e, name: string) => {
++  return readCase(resolveRepoRoot(), name);
++});
++
++ipcMain.handle(
++  "cases:compile",
++  async (
++    _e,
++    opts: { session?: string; name?: string; useLlm?: boolean; noAssertions?: boolean } = {}
++  ): Promise<{ caseFile: any; warnings: string[] }> => {
++    const repoRoot = resolveRepoRoot();
++    const eventsPath = resolveSessionEvents(opts.session);
++
++    let provider: { baseUrl: string; model: string; apiKey?: string } | undefined;
++    if (opts.useLlm !== false) {
++      const resolved = resolveProviderConfig(getConfig().provider);
++      if (resolved) {
++        provider = { baseUrl: resolved.baseUrl, model: resolved.model, apiKey: resolved.apiKey };
++      }
++    }
++
++    const draft = await compileCaseDraft({
++      eventsPath,
++      name: opts.name,
++      repoRoot,
++      provider,
++      // 纯自然语言用法：不生成任何断言，PASS 仅表示动作全部执行成功
++      assertions: opts.noAssertions ? "none" : "auto",
++    });
++    return { caseFile: draft.caseFile, warnings: draft.warnings };
++  }
++);
++
++ipcMain.handle("cases:save", async (_e, caseFile: any) => {
++  const dir = writeCaseFile(resolveRepoRoot(), caseFile);
++  return { dir };
++});
++
++ipcMain.handle("cases:run", async (event, name: string) => {
++  const repoRoot = resolveRepoRoot();
++  const script = path.join(repoRoot, "packages", "core", "scripts", "case-run.mjs");
++  if (!existsSync(script)) throw new Error(`case runner not found: ${script}`);
++
++  const send = (line: string) => {
++    try {
++      event.sender.send("cases:run-output", line);
++    } catch {
++      /* window closed */
++    }
++  };
++
++  return await new Promise<{ code: number | null }>((resolve) => {
++    const child = spawn(process.execPath, [script, name], {
++      cwd: repoRoot,
++      env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
++    });
++    child.stdout?.on("data", (d: Buffer) => send(d.toString()));
++    child.stderr?.on("data", (d: Buffer) => send(d.toString()));
++    child.on("error", (err) => {
++      send(`✘ failed to start runner: ${err.message}\n`);
++      resolve({ code: 2 });
++    });
++    child.on("close", (code) => resolve({ code }));
++  });
++});
+diff --git a/packages/desktop/src/preload.ts b/packages/desktop/src/preload.ts
+index ff7806e..f8241e3 100644
+--- a/packages/desktop/src/preload.ts
++++ b/packages/desktop/src/preload.ts
+@@ -560,6 +560,37 @@ const jarvisAPI = {
+       return ipcRenderer.invoke("execution:refine-gherkin", currentGherkin, instruction, testInput);
+     },
+   },
++
++  /**
++   * Deterministic cases: compile a recorded run once, then replay it without a model.
++   */
++  cases: {
++    list: (): Promise<string[]> => ipcRenderer.invoke("cases:list"),
++
++    read: (name: string): Promise<any> => ipcRenderer.invoke("cases:read", name),
++
++    compile: (opts?: {
++      session?: string;
++      name?: string;
++      useLlm?: boolean;
++      noAssertions?: boolean;
++    }): Promise<{ caseFile: any; warnings: string[] }> =>
++      ipcRenderer.invoke("cases:compile", opts || {}),
++
++    save: (caseFile: any): Promise<{ dir: string }> =>
++      ipcRenderer.invoke("cases:save", caseFile),
++
++    run: (name: string): Promise<{ code: number | null }> =>
++      ipcRenderer.invoke("cases:run", name),
++
++    onRunOutput: (callback: (chunk: string) => void): (() => void) => {
++      const handler = (_: Electron.IpcRendererEvent, chunk: string) => callback(chunk);
++      ipcRenderer.on("cases:run-output", handler);
++      return () => {
++        ipcRenderer.removeListener("cases:run-output", handler);
++      };
++    },
++  },
+ };
+ 
+ // Expose API to renderer
+diff --git a/packages/desktop/src/renderer/App.tsx b/packages/desktop/src/renderer/App.tsx
+index 1b8dfc6..e75d965 100644
+--- a/packages/desktop/src/renderer/App.tsx
++++ b/packages/desktop/src/renderer/App.tsx
+@@ -1,6 +1,7 @@
+ import { useCallback, useEffect, useRef, useState } from "react";
+ import { ActivityLogs } from "./components/ActivityLogs";
+ import { AgentsSkillsPanel } from "./components/AgentsSkillsPanel";
++import { CasesPanel } from "./components/CasesPanel";
+ import { ChatInterface } from "./components/ChatInterface";
+ import { Header } from "./components/Header";
+ import { HelpPanel } from "./components/HelpPanel";
+@@ -381,6 +382,9 @@ export default function App() {
+       case "recording":
+         setRightView("recording");
+         break;
++      case "cases":
++        setRightView("cases");
++        break;
+       case "settings":
+         setRightView("settings");
+         break;
+@@ -536,6 +540,20 @@ export default function App() {
+           </div>
+         )}
+ 
++        {rightView === "cases" && (
++          <div className="flex flex-1 overflow-hidden">
++            <div className="flex-1 overflow-hidden">
++              <CasesPanel />
++            </div>
++            {showLogs && (
++              <ActivityLogs
++                logs={logs}
++                onClear={() => setLogs([])}
++              />
++            )}
++          </div>
++        )}
++
+         {rightView === "settings" && (
+           <div className="flex flex-1 overflow-hidden">
+             <div className="flex-1 overflow-hidden">
+diff --git a/packages/desktop/src/renderer/components/CasesPanel.tsx b/packages/desktop/src/renderer/components/CasesPanel.tsx
+new file mode 100644
+index 0000000..0a7f56f
+--- /dev/null
++++ b/packages/desktop/src/renderer/components/CasesPanel.tsx
+@@ -0,0 +1,346 @@
++import { useCallback, useEffect, useRef, useState } from "react";
++import { FlaskConical, Loader2, Play, RefreshCw, Save, X } from "lucide-react";
++
++interface DraftState {
++  caseFile: any;
++  warnings: string[];
++}
++
++function locatorText(spec: any): string {
++  if (!spec) return "?";
++  if (spec.by === "role") return `role=${spec.role}${spec.name ? ` name="${spec.name}"` : ""}`;
++  if (spec.by === "text") return `text=${spec.regex ? `/${spec.text}/` : `"${spec.text}"`}`;
++  if (spec.by === "label") return `label="${spec.label}"`;
++  if (spec.by === "placeholder") return `placeholder="${spec.placeholder}"`;
++  return `css=${spec.selector}`;
++}
++
++function describeAction(a: any): string {
++  if (a.kind === "goto") return `goto ${a.url}`;
++  if (a.kind === "raw") return `⚠ raw: ${a.command}`;
++  const val = a.value !== undefined ? ` = ${JSON.stringify(a.value)}` : "";
++  return `${a.kind} ${locatorText(a.locator)}${val}`;
++}
++
++function describeAssertion(a: any): string {
++  const loc = locatorText(a.locator);
++  if (a.kind === "toHaveText") return `${loc} 文本 == ${JSON.stringify(a.expected)}`;
++  if (a.kind === "toContainText") return `${loc} 包含 ${JSON.stringify(a.expected)}`;
++  if (a.kind === "toHaveCount") return `${loc} 数量 == ${a.expected}`;
++  return `${loc} 可见`;
++}
++
++export function CasesPanel() {
++  const [cases, setCases] = useState<string[]>([]);
++  const [caseName, setCaseName] = useState("");
++  const [draft, setDraft] = useState<DraftState | null>(null);
++  const [selected, setSelected] = useState<any | null>(null);
++  const [running, setRunning] = useState<string | null>(null);
++  const [compiling, setCompiling] = useState(false);
++  const [logs, setLogs] = useState("");
++  const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
++  const logRef = useRef<HTMLPreElement | null>(null);
++
++  const load = useCallback(async () => {
++    try {
++      const list = await window.jarvis.cases.list();
++      setCases(list);
++    } catch (err) {
++      setMessage({ ok: false, text: err instanceof Error ? err.message : String(err) });
++    }
++  }, []);
++
++  useEffect(() => {
++    void load();
++    const off = window.jarvis.cases.onRunOutput((chunk) => {
++      setLogs((prev) => (prev + chunk).slice(-40000));
++    });
++    return off;
++  }, [load]);
++
++  useEffect(() => {
++    if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
++  }, [logs]);
++
++  const [noAssertions, setNoAssertions] = useState(false);
++
++  const compileLatest = async (useLlm: boolean) => {
++    setCompiling(true);
++    setMessage(null);
++    try {
++      const res = await window.jarvis.cases.compile({
++        session: "latest",
++        name: caseName.trim() || undefined,
++        useLlm,
++        noAssertions,
++      });
++      setDraft(res);
++      setSelected(res.caseFile);
++    } catch (err) {
++      setMessage({ ok: false, text: err instanceof Error ? err.message : String(err) });
++    } finally {
++      setCompiling(false);
++    }
++  };
++
++  const saveDraft = async () => {
++    if (!draft) return;
++    try {
++      const { dir } = await window.jarvis.cases.save(draft.caseFile);
++      setDraft(null);
++      setMessage({ ok: true, text: `已保存到 ${dir}` });
++      await load();
++    } catch (err) {
++      setMessage({ ok: false, text: err instanceof Error ? err.message : String(err) });
++    }
++  };
++
++  const runCase = async (name: string) => {
++    setRunning(name);
++    setLogs("");
++    setMessage(null);
++    try {
++      const { code } = await window.jarvis.cases.run(name);
++      setMessage({
++        ok: code === 0,
++        text: code === 0 ? `✔ ${name} 通过` : `✘ ${name} 失败 (exit ${code})`,
++      });
++    } catch (err) {
++      setMessage({ ok: false, text: err instanceof Error ? err.message : String(err) });
++    } finally {
++      setRunning(null);
++    }
++  };
++
++  const openCase = async (name: string) => {
++    try {
++      setSelected(await window.jarvis.cases.read(name));
++    } catch (err) {
++      setMessage({ ok: false, text: err instanceof Error ? err.message : String(err) });
++    }
++  };
++
++  const detail = selected;
++
++  return (
++    <div className="h-full flex flex-col bg-bg overflow-hidden">
++      {/* header */}
++      <div className="px-5 py-3 border-b border-border flex items-center gap-2">
++        <FlaskConical size={18} className="text-accent" />
++        <h2 className="text-sm font-semibold text-text">Cases</h2>
++        <span className="text-xs text-text-muted">（录制 → 编译 → 无 LLM 重放）</span>
++        <input
++          value={caseName}
++          onChange={(e) => setCaseName(e.target.value)}
++          placeholder="用例名（可空，默认自动生成）"
++          className="ml-3 w-56 px-2 py-1 text-xs rounded-md bg-surface-2 border border-border text-text placeholder:text-text-muted focus:outline-none focus:ring-1 focus:ring-accent"
++        />
++        <div className="ml-auto flex items-center gap-2">
++          <button
++            onClick={() => void compileLatest(true)}
++            disabled={compiling}
++            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-brand-gradient text-accent-fg hover:opacity-90 disabled:opacity-50"
++          >
++            {compiling ? <Loader2 size={14} className="animate-spin" /> : <FlaskConical size={14} />}
++            编译最新会话
++          </button>
++          <label
++            className="flex items-center gap-1.5 text-xs text-text-muted select-none cursor-pointer"
++            title="不生成任何断言：PASS 只代表动作全部执行成功（纯自然语言提示词用法）"
++          >
++            <input
++              type="checkbox"
++              checked={noAssertions}
++              onChange={(e) => setNoAssertions(e.target.checked)}
++              className="accent-current"
++            />
++            不生成断言
++          </label>
++          <button
++            onClick={() => void compileLatest(false)}
++            disabled={compiling}
++            title="只用规则，不调用模型"
++            className="px-2 py-1.5 text-xs rounded-md border border-border text-text-muted hover:text-text hover:bg-surface-2 disabled:opacity-50"
++          >
++            仅规则
++          </button>
++          <button
++            onClick={() => void load()}
++            title="刷新"
++            className="p-1.5 rounded-md text-text-muted hover:text-accent hover:bg-surface-2"
++          >
++            <RefreshCw size={15} />
++          </button>
++        </div>
++      </div>
++
++      {draft && draft.caseFile?.assertions?.length === 0 && (
++        <div className="mx-5 mt-3 px-3 py-2 rounded-md text-xs border bg-warning/10 border-warning/40 text-warning">
++          断言数量为 0 —— 这条用例不会验证任何东西（仅提醒，仍可保存）。建议检查模型是否可用，或在提示词里写明确的可观测校验。
++        </div>
++      )}
++
++      {message && (
++        <div
++          className={`mx-5 mt-3 px-3 py-2 rounded-md text-xs border ${
++            message.ok
++              ? "bg-success/10 border-success/30 text-success"
++              : "bg-danger/10 border-danger/30 text-danger"
++          }`}
++        >
++          {message.text}
++        </div>
++      )}
++
++      <div className="flex-1 min-h-0 flex">
++        {/* left: list + detail */}
++        <div className="w-1/2 min-w-[320px] border-r border-border flex flex-col min-h-0">
++          <div className="px-5 py-2 text-xs font-semibold text-text-muted uppercase tracking-wide">
++            已编译用例 ({cases.length})
++          </div>
++          <div className="flex-1 overflow-y-auto px-3 pb-3 space-y-1">
++            {cases.length === 0 && (
++              <p className="px-2 py-6 text-sm text-text-muted">
++                还没有用例。先跑一条自然语言测试，再点「编译最新会话」。
++              </p>
++            )}
++            {cases.map((name) => (
++              <div
++                key={name}
++                className={`flex items-center gap-2 px-2 py-2 rounded-md border ${
++                  selected?.name === name
++                    ? "border-accent/40 bg-accent/10"
++                    : "border-transparent hover:bg-surface-2"
++                }`}
++              >
++                <button
++                  onClick={() => void openCase(name)}
++                  className="flex-1 text-left text-sm text-text truncate"
++                  title="查看"
++                >
++                  {name}
++                </button>
++                <button
++                  onClick={() => void runCase(name)}
++                  disabled={running !== null}
++                  className="flex items-center gap-1 px-2 py-1 text-xs rounded border border-border hover:bg-surface-2 text-text-muted hover:text-accent disabled:opacity-50"
++                >
++                  {running === name ? (
++                    <Loader2 size={12} className="animate-spin" />
++                  ) : (
++                    <Play size={12} />
++                  )}
++                  运行
++                </button>
++              </div>
++            ))}
++          </div>
++        </div>
++
++        {/* right: detail / draft review */}
++        <div className="flex-1 min-w-0 overflow-y-auto px-5 py-4">
++          {!detail && <p className="text-sm text-text-muted">选一个用例查看详情，或编译最新会话。</p>}
++
++          {detail && (
++            <div className="space-y-4">
++              <div>
++                <div className="flex items-center gap-2">
++                  <h3 className="text-sm font-semibold text-text">{detail.name}</h3>
++                  {draft && (
++                    <span className="px-2 py-0.5 text-[10px] rounded bg-warning/15 text-warning border border-warning/30">
++                      待确认
++                    </span>
++                  )}
++                </div>
++                <div className="mt-1 text-xs text-text-muted space-y-0.5">
++                  <div>来源会话: {detail.source?.sessionId}</div>
++                  {detail.source?.verdict && <div>录制结论: {detail.source.verdict}</div>}
++                  {detail.compile?.via && <div>编译方式: {detail.compile.via}</div>}
++                </div>
++              </div>
++
++              {draft && (
++                <div className="flex items-center gap-2 p-3 rounded-md border border-warning/40 bg-warning/10">
++                  <span className="text-xs text-text">确认无误后再保存（可点「运行」先验证）：</span>
++                  <button
++                    onClick={() => void saveDraft()}
++                    className="ml-auto flex items-center gap-1 px-3 py-1.5 text-xs rounded-md bg-success/20 text-success border border-success/40 hover:bg-success/30"
++                  >
++                    <Save size={13} /> 保存
++                  </button>
++                  <button
++                    onClick={() => setDraft(null)}
++                    className="flex items-center gap-1 px-3 py-1.5 text-xs rounded-md border border-border text-text-muted hover:text-text hover:bg-surface-2"
++                  >
++                    <X size={13} /> 取消
++                  </button>
++                </div>
++              )}
++
++              {draft?.warnings?.length ? (
++                <div className="text-xs text-warning">
++                  {draft.warnings.map((w, i) => (
++                    <div key={i}>⚠ {w}</div>
++                  ))}
++                </div>
++              ) : null}
++
++              <div>
++                <h4 className="text-xs font-semibold text-text-muted uppercase mb-1">
++                  动作 ({detail.actions?.length ?? 0})
++                </h4>
++                <ol className="text-xs font-mono text-text space-y-1">
++                  {(detail.actions || []).map((a: any, i: number) => (
++                    <li key={i} className="px-2 py-1 bg-surface-2 rounded">
++                      {i + 1}. {describeAction(a)}
++                    </li>
++                  ))}
++                </ol>
++              </div>
++
++              <div>
++                <h4 className="text-xs font-semibold text-text-muted uppercase mb-1">
++                  断言 ({detail.assertions?.length ?? 0})
++                </h4>
++                <ol className="text-xs font-mono text-text space-y-1">
++                  {(detail.assertions || []).map((a: any, i: number) => (
++                    <li key={i} className="px-2 py-1 bg-surface-2 rounded">
++                      A{i + 1}. {describeAssertion(a)}
++                    </li>
++                  ))}
++                </ol>
++              </div>
++
++              {detail.steps?.length ? (
++                <div>
++                  <h4 className="text-xs font-semibold text-text-muted uppercase mb-1">原始步骤</h4>
++                  <ol className="text-xs text-text-muted space-y-0.5 list-decimal list-inside">
++                    {detail.steps.map((s: string, i: number) => (
++                      <li key={i}>{s}</li>
++                    ))}
++                  </ol>
++                </div>
++              ) : null}
++            </div>
++          )}
++        </div>
++      </div>
++
++      {/* run console */}
++      {(logs || running) && (
++        <div className="h-48 border-t border-border flex flex-col">
++          <div className="px-5 py-1.5 text-[11px] text-text-muted flex items-center gap-2">
++            {running ? <Loader2 size={12} className="animate-spin" /> : null}
++            运行输出
++          </div>
++          <pre
++            ref={logRef}
++            className="flex-1 overflow-auto px-5 pb-3 text-[11px] font-mono text-text whitespace-pre-wrap"
++          >
++            {logs || "…"}
++          </pre>
++        </div>
++      )}
++    </div>
++  );
++}
+diff --git a/packages/desktop/src/renderer/components/ToolBar.tsx b/packages/desktop/src/renderer/components/ToolBar.tsx
+index 5715086..da2dcb6 100644
+--- a/packages/desktop/src/renderer/components/ToolBar.tsx
++++ b/packages/desktop/src/renderer/components/ToolBar.tsx
+@@ -1,5 +1,6 @@
+ import {
+   Bot,
++  FlaskConical,
+   HelpCircle,
+   MessageSquare,
+   PanelRight,
+@@ -10,8 +11,8 @@ import {
+ import logoUrl from "../assets/logo.png";
+ import { ThemeToggle } from "./ThemeToggle";
+ 
+-export type RightView = "chat" | "agents-skills" | "recording" | "settings" | "help";
+-export type ToolBarAction = "toggle-chat-history" | "agents-skills" | "recording" | "settings" | "help" | "toggle-activity";
++export type RightView = "chat" | "agents-skills" | "recording" | "cases" | "settings" | "help";
++export type ToolBarAction = "toggle-chat-history" | "agents-skills" | "recording" | "cases" | "settings" | "help" | "toggle-activity";
+ 
+ interface ToolBarProps {
+   rightView: RightView;
+@@ -25,6 +26,7 @@ const TOOLBAR_ITEMS: { action: ToolBarAction; icon: typeof Bot; label: string }[
+   { action: "toggle-chat-history", icon: MessageSquare, label: "Chat" },
+   { action: "agents-skills", icon: Bot, label: "Agents & Skills" },
+   { action: "recording", icon: Video, label: "Record" },
++  { action: "cases", icon: FlaskConical, label: "Cases" },
+   { action: "settings", icon: Settings, label: "Settings" },
+   { action: "help", icon: HelpCircle, label: "Help" },
+ ];
+diff --git a/packages/desktop/src/renderer/global.d.ts b/packages/desktop/src/renderer/global.d.ts
+index 0769bb6..88c99f7 100644
+--- a/packages/desktop/src/renderer/global.d.ts
++++ b/packages/desktop/src/renderer/global.d.ts
+@@ -96,6 +96,23 @@ declare global {
+         closeBrowser: () => Promise<{ success: boolean }>;
+         onScreencastFrame: (callback: (frame: { data: string; timestamp: number }) => void) => () => void;
+       };
++
++      cases: {
++        list: () => Promise<string[]>;
++        read: (name: string) => Promise<any>;
++        compile: (opts?: {
++          session?: string;
++          name?: string;
++          useLlm?: boolean;
++          noAssertions?: boolean;
++        }) => Promise<{
++          caseFile: any;
++          warnings: string[];
++        }>;
++        save: (caseFile: any) => Promise<{ dir: string }>;
++        run: (name: string) => Promise<{ code: number | null }>;
++        onRunOutput: (callback: (chunk: string) => void) => () => void;
++      };
+     };
+   }
+ }

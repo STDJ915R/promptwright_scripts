@@ -1,0 +1,23 @@
+# Promptwright agentic tool-use tuning for qwen3:8b
+# Mirrors qwen3.5:9b-agent-v2 (see Modelfile.qwen3.5-agent-v2).
+# Goal: stable multi-step OpenAI tool_calls in the Playwright agent loop.
+# Changed vs base qwen3:8b:
+#   temperature      0.6  -> 0.2    (deterministic action selection)
+#   top_p            0.95 -> 0.9
+#   top_k            20   -> 40     (less aggressive truncation)
+#   presence_penalty -    -> 0      (base default; avoid high penalty killing the
+#                                    repeated "emit a tool call" pattern)
+#   repeat_penalty   1.0  -> 1.05   (mild; let the model repeat tool-call structure)
+#   num_ctx          40960 -> 8192  (HARD LIMIT: GPU is RTX 5060 Laptop 8GB. At
+#                                   num_ctx 10240+ Ollama starts spilling to CPU
+#                                   (10-40% CPU) and throughput tanks ~5x. 8192 stays
+#                                   100% GPU. 32768 forced 41% CPU offload -> 30-40s/step.)
+# NOTE: qwen3 has no standalone RENDERER/PARSER registered in Ollama (unlike qwen3.5),
+#       so we keep the inherited TEMPLATE from qwen3:8b and only override PARAMETERs.
+FROM qwen3:8b
+PARAMETER num_ctx 16384
+PARAMETER temperature 0.2
+PARAMETER top_p 0.9
+PARAMETER top_k 40
+PARAMETER presence_penalty 0
+PARAMETER repeat_penalty 1.05
