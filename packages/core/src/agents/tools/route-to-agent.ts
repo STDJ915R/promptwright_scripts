@@ -75,9 +75,11 @@ export function createRouteToAgentTool(
         );
 
         // Send the task to the sub-agent and wait for completion
+        // Timeout for a full sub-agent run. Raised to 24 hours: local models can
+        // spend several minutes per step, and a long multi-page case may need more.
         const response = await session.sendAndWait(
           { prompt: taskDescription },
-          300000, // 5 minute timeout for test execution
+          86400000, // 24 hour timeout for test execution
         );
 
         const result = response?.data.content || "Agent completed without a response.";
