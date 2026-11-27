@@ -70,16 +70,21 @@ orchestrator:
 # IMPORTANT for *agentic* use (tool calls): the model must emit structured
 # OpenAI tool_calls AND stay coherent under the agent's full toolset. In testing,
 # small local models struggled — qwen2.5-coder:7b returned tool calls as plain
-# text (not executed), and gemma "thinking" models returned empty content (and
-# their content:null tool turns are rejected by Ollama as
-# "invalid message content type: <nil>"). For agentic browser work prefer a
-# strong instruct model (larger Llama/Qwen instruct) or a hosted provider like
-# Moonshot above. Simple chat works with most local models.
+# text (not executed), and gemma "thinking" models returned empty content.
+# For agentic browser work prefer a strong instruct model (larger Llama/Qwen
+# instruct) or a hosted provider like Moonshot above. Simple chat works with
+# most local models.
+#
+# NOTE: Ollama rejects the `content: null` tool turns the Copilot runtime emits
+# ("invalid message content type: <nil>"). Fix that with `normalizeNullContent:
+# true` (see the advanced fields below) — it rewrites the field to "" before the
+# request leaves your machine.
 # provider:
 #   type: openai                   # Ollama exposes an OpenAI-compatible API
 #   baseUrl: http://localhost:11434/v1
 #   model: llama3.1:8b             # any locally pulled instruct model id
 #   displayName: "Ollama (local)"
+#   normalizeNullContent: true     # recommended for Ollama
 
 # --- Preset 3: Azure AI Foundry -----------------------------------------
 # provider:
@@ -106,6 +111,11 @@ orchestrator:
 #     X-Custom-Header: value
 #   maxPromptTokens:               # override model default
 #   maxOutputTokens:               # override model default
+#   normalizeNullContent: true     # rewrite `content: null` -> "" before sending.
+#                                  # Needed by strict providers (Ollama). Routes the
+#                                  # provider through a loopback rewriting proxy on
+#                                  # 127.0.0.1. openai type + completions wire only.
+#                                  # Or set PROMPTWRIGHT_PROVIDER_NORMALIZE_NULL_CONTENT=1
 #
 # Note: AWS Bedrock is not a native provider type. Use an OpenAI-compatible
 # gateway (e.g. LiteLLM) with the OpenAI preset above. Native support tracked

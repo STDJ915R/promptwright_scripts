@@ -112,6 +112,17 @@ export interface CustomProviderConfig {
     maxOutputTokens?: number;
     /** Display name for the UI */
     displayName?: string;
+    /**
+     * Rewrite `content: null` to "" in outgoing Chat Completions request bodies.
+     *
+     * The Copilot CLI runtime sends `content: null` on assistant turns that only
+     * carry tool calls. Strict OpenAI-compatible providers (e.g. Ollama) reject
+     * that with "invalid message content type: <nil>". Enabling this routes the
+     * provider through a loopback rewriting proxy (127.0.0.1) that normalizes the
+     * field before forwarding. Only applies to type "openai" with the
+     * "completions" wire API; ignored otherwise. Default: false.
+     */
+    normalizeNullContent?: boolean;
 }
 
 /**

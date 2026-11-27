@@ -14,7 +14,11 @@ import { SkillManager } from "./skills/manager.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-import { toSDKProviderConfig } from "./config/provider.js";
+import {
+  startContentNormalizer,
+  stopContentNormalizer,
+  toSDKProviderConfig,
+} from "./config/provider.js";
 import type { CustomProviderConfig } from "./config/types.js";
 import type {
     JarvisEvent,
@@ -183,6 +187,14 @@ export class JarvisClient extends EventEmitter {
 
     try {
       this.log("debug", "Starting Copilot client...");
+
+      // Start the optional null-content rewrite proxy before any session is
+      // created, so every session (orchestrator, sub-agents, legacy) resolves
+      // its baseUrl to the proxy through toSDKProviderConfig().
+      if (this.options.provider) {
+        await startContentNormalizer(this.options.provider, this.options.verbose);
+      }
+
       await this.client.start();
       this.log("debug", "Copilot client started");
 
@@ -222,6 +234,8 @@ export class JarvisClient extends EventEmitter {
       this.emitEvent({ type: "connected" });
     } catch (error) {
       this.setState("error");
+      // Don't leave a loopback listener behind if startup failed midway.
+      await stopContentNormalizer();
       const errorMsg = error instanceof Error ? error.message : String(error);
       const errorStack = error instanceof Error ? error.stack : undefined;
       console.error("[JARVIS SDK] Failed to start:", errorMsg);
@@ -575,6 +589,8 @@ export class JarvisClient extends EventEmitter {
     }
 
     this.copilotSessionId = null;
+    // Release the rewrite proxy's loopback listener (no-op when not enabled).
+    await stopContentNormalizer();
     // SDK 1.0: stop() resolves with any cleanup errors instead of throwing.
     const stopErrors = await this.client.stop();
     if (stopErrors.length > 0) {

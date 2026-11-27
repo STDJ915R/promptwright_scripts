@@ -220,9 +220,16 @@ provider:                          # BYOK — login-less
   baseUrl: https://api.moonshot.ai/v1
   model: kimi-k2.5
   # apiKey: ...                    # or PROMPTWRIGHT_PROVIDER_API_KEY env
+  # normalizeNullContent: true     # strict providers (Ollama); see below
 ```
 
 Config-file values win; environment variables fill any gaps, so a pure `export`-and-run launch works too.
+
+### Strict providers and `content: null`
+
+The Copilot runtime marks assistant turns that carry only tool calls as `content: null`. OpenAI accepts that; strict OpenAI-compatible providers reject it — Ollama returns `invalid message content type: <nil>`.
+
+Set `normalizeNullContent: true` on the provider (or export `PROMPTWRIGHT_PROVIDER_NORMALIZE_NULL_CONTENT=1`) and Promptwright starts a loopback rewriting proxy on `127.0.0.1` that turns the field into `""` before the request leaves your machine. Auth headers, SSE streaming, and every other field pass through untouched. Applies to `type: openai` with the `completions` wire API; other wire formats bypass the proxy.
 
 ---
 

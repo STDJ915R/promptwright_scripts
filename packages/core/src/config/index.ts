@@ -292,5 +292,10 @@ export type {
 } from "./types.js";
 
 // Re-export provider helpers
-export { resolveProviderConfig, toSDKProviderConfig } from "./provider.js";
+export {
+    resolveProviderConfig,
+    startContentNormalizer,
+    stopContentNormalizer,
+    toSDKProviderConfig,
+} from "./provider.js";
 export type { SDKProviderConfig } from "./provider.js";
