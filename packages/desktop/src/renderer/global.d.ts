@@ -96,6 +96,23 @@ declare global {
         closeBrowser: () => Promise<{ success: boolean }>;
         onScreencastFrame: (callback: (frame: { data: string; timestamp: number }) => void) => () => void;
       };
+
+      cases: {
+        list: () => Promise<string[]>;
+        read: (name: string) => Promise<any>;
+        compile: (opts?: {
+          session?: string;
+          name?: string;
+          useLlm?: boolean;
+          noAssertions?: boolean;
+        }) => Promise<{
+          caseFile: any;
+          warnings: string[];
+        }>;
+        save: (caseFile: any) => Promise<{ dir: string }>;
+        run: (name: string) => Promise<{ code: number | null }>;
+        onRunOutput: (callback: (chunk: string) => void) => () => void;
+      };
     };
   }
 }

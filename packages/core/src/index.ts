@@ -1,6 +1,9 @@
 // Main exports
 export { JarvisClient } from "./client.js";
 
+// Deterministic case compiler (recorded run -> LLM-free replay)
+export * from "./compiler/index.js";
+
 // Type exports
 export type {
   JarvisEvent,
@@ -11,7 +14,7 @@ export type {
 export {
   APP_NAME,
   DEFAULT_CONFIG, getConfig, getConfigPath, initConfig, loadConfig, resetConfig, saveConfig,
-  resolveProviderConfig, toSDKProviderConfig,
+  resolveProviderConfig, startContentNormalizer, stopContentNormalizer, toSDKProviderConfig,
 } from "./config/index.js";
 export type {
   AgentConfigOverride,

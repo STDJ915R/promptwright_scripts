@@ -1,5 +1,6 @@
 import {
   Bot,
+  FlaskConical,
   HelpCircle,
   MessageSquare,
   PanelRight,
@@ -10,8 +11,8 @@ import {
 import logoUrl from "../assets/logo.png";
 import { ThemeToggle } from "./ThemeToggle";
 
-export type RightView = "chat" | "agents-skills" | "recording" | "settings" | "help";
-export type ToolBarAction = "toggle-chat-history" | "agents-skills" | "recording" | "settings" | "help" | "toggle-activity";
+export type RightView = "chat" | "agents-skills" | "recording" | "cases" | "settings" | "help";
+export type ToolBarAction = "toggle-chat-history" | "agents-skills" | "recording" | "cases" | "settings" | "help" | "toggle-activity";
 
 interface ToolBarProps {
   rightView: RightView;
@@ -25,6 +26,7 @@ const TOOLBAR_ITEMS: { action: ToolBarAction; icon: typeof Bot; label: string }[
   { action: "toggle-chat-history", icon: MessageSquare, label: "Chat" },
   { action: "agents-skills", icon: Bot, label: "Agents & Skills" },
   { action: "recording", icon: Video, label: "Record" },
+  { action: "cases", icon: FlaskConical, label: "Cases" },
   { action: "settings", icon: Settings, label: "Settings" },
   { action: "help", icon: HelpCircle, label: "Help" },
 ];

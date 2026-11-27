@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ActivityLogs } from "./components/ActivityLogs";
 import { AgentsSkillsPanel } from "./components/AgentsSkillsPanel";
+import { CasesPanel } from "./components/CasesPanel";
 import { ChatInterface } from "./components/ChatInterface";
 import { Header } from "./components/Header";
 import { HelpPanel } from "./components/HelpPanel";
@@ -381,6 +382,9 @@ export default function App() {
       case "recording":
         setRightView("recording");
         break;
+      case "cases":
+        setRightView("cases");
+        break;
       case "settings":
         setRightView("settings");
         break;
@@ -526,6 +530,20 @@ export default function App() {
           <div className="flex flex-1 overflow-hidden">
             <div className="flex-1 overflow-hidden">
               <RecordingPanel />
+            </div>
+            {showLogs && (
+              <ActivityLogs
+                logs={logs}
+                onClear={() => setLogs([])}
+              />
+            )}
+          </div>
+        )}
+
+        {rightView === "cases" && (
+          <div className="flex flex-1 overflow-hidden">
+            <div className="flex-1 overflow-hidden">
+              <CasesPanel />
             </div>
             {showLogs && (
               <ActivityLogs

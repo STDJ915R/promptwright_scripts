@@ -25,11 +25,16 @@ import {
     saveConfig,
     ScreencastRecorder,
     writePlaywrightCLIConfig,
+    // Deterministic case compiler
+    compileCaseDraft,
+    writeCase as writeCaseFile,
+    listCases,
+    readCase,
 } from "@promptwright/core";
 
 import { app, BrowserWindow, dialog, ipcMain, nativeImage } from "electron";
-import { execFileSync, spawnSync } from "child_process";
-import { existsSync, readdirSync } from "fs";
+import { execFileSync, spawn, spawnSync } from "child_process";
+import { existsSync, readdirSync, statSync } from "fs";
 import fs from "fs/promises";
 import path from "path";
 import { fileURLToPath } from "url";
@@ -2501,4 +2506,127 @@ IMPORTANT:
     console.error("[IPC] Failed to refine Gherkin:", error);
     throw new Error(`Failed to refine Gherkin: ${error instanceof Error ? error.message : String(error)}`);
   }
+});
+
+/* ------------------------------------------------------------------ */
+/* Deterministic cases (compile once -> replay without a model)        */
+/* ------------------------------------------------------------------ */
+
+function resolveRepoRoot(): string {
+  const candidates = [
+    path.resolve(process.cwd(), "..", ".."),
+    path.resolve(app.getAppPath(), "..", "..", ".."),
+  ];
+  for (const c of candidates) {
+    if (existsSync(path.join(c, "packages", "core", "scripts", "case-run.mjs"))) return c;
+  }
+  return candidates[0];
+}
+
+interface SessionDirInfo {
+  id: string;
+  events: string;
+  mtime: number;
+}
+
+function listSessionDirs(): SessionDirInfo[] {
+  const root = path.join(app.getPath("home"), ".copilot", "session-state");
+  if (!existsSync(root)) return [];
+  return readdirSync(root, { withFileTypes: true })
+    .filter((e) => e.isDirectory())
+    .map((e) => {
+      const events = path.join(root, e.name, "events.jsonl");
+      let mtime = 0;
+      try {
+        mtime = statSync(events).mtimeMs;
+      } catch {
+        /* missing */
+      }
+      return { id: e.name, events, mtime };
+    })
+    .filter((s) => existsSync(s.events))
+    .sort((a, b) => b.mtime - a.mtime);
+}
+
+function resolveSessionEvents(wanted?: string): string {
+  const all = listSessionDirs();
+  if (all.length === 0) throw new Error("no recorded sessions found (.copilot/session-state is empty)");
+  if (!wanted || wanted === "latest") return all[0].events;
+  const matches = all.filter((s) => s.id === wanted || s.id.startsWith(wanted));
+  if (matches.length === 0) throw new Error(`no session matching "${wanted}"`);
+  if (matches.length > 1)
+    throw new Error(
+      `ambiguous session "${wanted}": ${matches.map((m) => m.id.slice(0, 8)).join(", ")}`
+    );
+  return matches[0].events;
+}
+
+ipcMain.handle("cases:list", async () => {
+  return listCases(resolveRepoRoot());
+});
+
+ipcMain.handle("cases:read", async (_e, name: string) => {
+  return readCase(resolveRepoRoot(), name);
+});
+
+ipcMain.handle(
+  "cases:compile",
+  async (
+    _e,
+    opts: { session?: string; name?: string; useLlm?: boolean; noAssertions?: boolean } = {}
+  ): Promise<{ caseFile: any; warnings: string[] }> => {
+    const repoRoot = resolveRepoRoot();
+    const eventsPath = resolveSessionEvents(opts.session);
+
+    let provider: { baseUrl: string; model: string; apiKey?: string } | undefined;
+    if (opts.useLlm !== false) {
+      const resolved = resolveProviderConfig(getConfig().provider);
+      if (resolved) {
+        provider = { baseUrl: resolved.baseUrl, model: resolved.model, apiKey: resolved.apiKey };
+      }
+    }
+
+    const draft = await compileCaseDraft({
+      eventsPath,
+      name: opts.name,
+      repoRoot,
+      provider,
+      // 纯自然语言用法：不生成任何断言，PASS 仅表示动作全部执行成功
+      assertions: opts.noAssertions ? "none" : "auto",
+    });
+    return { caseFile: draft.caseFile, warnings: draft.warnings };
+  }
+);
+
+ipcMain.handle("cases:save", async (_e, caseFile: any) => {
+  const dir = writeCaseFile(resolveRepoRoot(), caseFile);
+  return { dir };
+});
+
+ipcMain.handle("cases:run", async (event, name: string) => {
+  const repoRoot = resolveRepoRoot();
+  const script = path.join(repoRoot, "packages", "core", "scripts", "case-run.mjs");
+  if (!existsSync(script)) throw new Error(`case runner not found: ${script}`);
+
+  const send = (line: string) => {
+    try {
+      event.sender.send("cases:run-output", line);
+    } catch {
+      /* window closed */
+    }
+  };
+
+  return await new Promise<{ code: number | null }>((resolve) => {
+    const child = spawn(process.execPath, [script, name], {
+      cwd: repoRoot,
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+    });
+    child.stdout?.on("data", (d: Buffer) => send(d.toString()));
+    child.stderr?.on("data", (d: Buffer) => send(d.toString()));
+    child.on("error", (err) => {
+      send(`✘ failed to start runner: ${err.message}\n`);
+      resolve({ code: 2 });
+    });
+    child.on("close", (code) => resolve({ code }));
+  });
 });

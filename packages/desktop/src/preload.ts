@@ -560,6 +560,37 @@ const jarvisAPI = {
       return ipcRenderer.invoke("execution:refine-gherkin", currentGherkin, instruction, testInput);
     },
   },
+
+  /**
+   * Deterministic cases: compile a recorded run once, then replay it without a model.
+   */
+  cases: {
+    list: (): Promise<string[]> => ipcRenderer.invoke("cases:list"),
+
+    read: (name: string): Promise<any> => ipcRenderer.invoke("cases:read", name),
+
+    compile: (opts?: {
+      session?: string;
+      name?: string;
+      useLlm?: boolean;
+      noAssertions?: boolean;
+    }): Promise<{ caseFile: any; warnings: string[] }> =>
+      ipcRenderer.invoke("cases:compile", opts || {}),
+
+    save: (caseFile: any): Promise<{ dir: string }> =>
+      ipcRenderer.invoke("cases:save", caseFile),
+
+    run: (name: string): Promise<{ code: number | null }> =>
+      ipcRenderer.invoke("cases:run", name),
+
+    onRunOutput: (callback: (chunk: string) => void): (() => void) => {
+      const handler = (_: Electron.IpcRendererEvent, chunk: string) => callback(chunk);
+      ipcRenderer.on("cases:run-output", handler);
+      return () => {
+        ipcRenderer.removeListener("cases:run-output", handler);
+      };
+    },
+  },
 };
 
 // Expose API to renderer

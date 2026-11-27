@@ -24,9 +24,14 @@
     "test:e2e:smoke": "pnpm --filter @promptwright/desktop test:e2e:smoke",
     "test:e2e:execution": "pnpm --filter @promptwright/desktop test:e2e:execution",
     "clean": "pnpm -r clean",
+    "case:compile": "node packages/core/scripts/case-compile.mjs",
+    "case:run": "node packages/core/scripts/case-run.mjs",
+    "case:list": "node packages/core/scripts/case-list.mjs",
     "typecheck": "pnpm -r typecheck",
     "sync:versions": "node scripts/sync-versions.js",
-    "version:increment": "node scripts/version-increment.js"
+    "version:increment": "node scripts/version-increment.js",
+    "case:run-branch": "node packages/core/scripts/case-run-branch.mjs",
+    "case:recompile": "node packages/core/scripts/case-recompile.mjs"
   },
   "keywords": [
     "promptwright",
